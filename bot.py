@@ -1,13 +1,27 @@
-import time, requests, pandas as pd, numpy as np
+import os, time, threading, requests, pandas as pd, numpy as np
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 TOKEN = "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c"
 CHAT_ID = "8795009653"
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+    def log_message(self, *args):
+        pass
+
+def start_web():
+    port = int(os.environ.get("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+
 def send(msg):
     try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": msg}, timeout=15)
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": msg}, timeout=15)
+        print("TG status:", r.status_code)
     except Exception as e:
-        print(e)
+        print("TG error:", e)
 
 def get_price():
     for u in ["https://api.gold-api.com/price/XAU", "https://data-asg.goldprice.org/dbXRates/USD"]:
@@ -15,8 +29,8 @@ def get_price():
             d = requests.get(u, timeout=15).json()
             if "price" in d: return float(d["price"])
             if "items" in d and d["items"]: return float(d["items"][0]["xauPrice"])
-        except Exception:
-            pass
+        except Exception as e:
+            print("Price error:", u, e)
     return None
 
 def calc_rsi(s, n=14):
@@ -25,6 +39,7 @@ def calc_rsi(s, n=14):
     dn = (-diff.clip(upper=0)).rolling(n).mean()
     return 100 - (100 / (1 + (up / dn.replace(0, np.nan))))
 
+threading.Thread(target=start_web, daemon=True).start()
 send("Bot XAUUSD MBB+RSI started")
 prices, last = [], None
 
