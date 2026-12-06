@@ -5,23 +5,35 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
 import numpy as np
+import yfinance as yf
 
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
-
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 BUFFER_PCT = 0.15
 RESET_PCT = 0.50
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
-# אופציונלי: רמות ידניות מ-TradingView לפי טיימפריים, לדוגמה:
-# MANUAL_LEVELS = {"1D": [3491.144, 3685.564, 3879.984, 4074.403, 4268.823]}
-MANUAL_LEVELS = {}
+YF_MAP = {
+    "1M": {"interval": "1mo", "period": "10y"},
+    "1W": {"interval": "1wk", "period": "5y"},
+    "1D": {"interval": "1d", "period": "2y"},
+    "12H": {"interval": "1h", "period": "60d", "resample": "12h"},
+    "8H": {"interval": "1h", "period": "60d", "resample": "8h"},
+    "6H": {"interval": "1h", "period": "60d", "resample": "6h"},
+    "4H": {"interval": "1h", "period": "60d", "resample": "4h"},
+    "2H": {"interval": "1h", "period": "60d", "resample": "2h"},
+    "1H": {"interval": "1h", "period": "60d"},
+}
 
 triggered_state = {}
+
+
+def log(msg: str):
+    print(msg, flush=True)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -46,9 +58,9 @@ def send(msg: str):
             json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"},
             timeout=15,
         )
-        print("TG status:", r.status_code)
+        log(f"TG status: {r.status_code}")
     except Exception as e:
-        print("TG error:", e)
+        log(f"TG error: {e}")
 
 
 def fetch_spot_price():
@@ -64,59 +76,48 @@ def fetch_spot_price():
             if val and val > 0:
                 return val
         except Exception as e:
-            print("Spot error:", url, e)
+            log(f"Spot error ({url}): {e}")
     return None
 
 
-def fetch_candles_for_tf(timeframe: str):
-    """
-    מושך נרות היסטוריים לטיימפריים המבוקש (כשהמקור הציבורי תומך בטווח).
-    מחזיר pandas Series של מחירי סגירה או None אם אין מספיק נרות.
-    """
-    binance_intervals = {
-        "1M": ("1M", 120),
-        "1W": ("1w", 120),
-        "1D": ("1d", 120),
-        "12H": ("12h", 120),
-        "8H": ("8h", 120),
-        "6H": ("6h", 120),
-        "4H": ("4h", 120),
-        "2H": ("2h", 120),
-        "1H": ("1h", 120),
-    }
-    interval_info = binance_intervals.get(timeframe)
-    if not interval_info:
+def fetch_closes_yf(tf: str):
+    cfg = YF_MAP.get(tf)
+    if not cfg:
         return None
-
-    interval_str, limit = interval_info
-    try:
-        url = f"https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval={interval_str}&limit={limit}"
-        r = requests.get(url, timeout=15)
-        r.raise_for_status()
-        rows = r.json()
-        if isinstance(rows, list) and len(rows) >= MBB_LENGTH:
-            closes = [float(row[4]) for row in rows if len(row) > 4]
+    for ticker in ["GC=F", "XAUUSD=X"]:
+        try:
+            df = yf.download(
+                ticker,
+                interval=cfg["interval"],
+                period=cfg["period"],
+                progress=False,
+                auto_adjust=False,
+            )
+            if df is None or df.empty:
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = df.dropna(subset=["Close"])
+            if "resample" in cfg:
+                df = df.resample(cfg["resample"]).agg({"Close": "last"}).dropna(subset=["Close"])
+            closes = df["Close"].astype(float)
             if len(closes) >= MBB_LENGTH:
-                return pd.Series(closes, dtype=float)
-    except Exception as e:
-        print("Candle fetch skip:", timeframe, e)
-
+                return closes
+        except Exception as e:
+            log(f"YF error ({tf} / {ticker}): {e}")
     return None
 
 
 def build_five_mbb_levels(closes: pd.Series):
     mbb_series = closes.rolling(window=MBB_LENGTH, min_periods=MBB_LENGTH).mean()
     std_series = closes.rolling(window=MBB_LENGTH, min_periods=MBB_LENGTH).std()
-
     mid = float(mbb_series.iloc[-1])
     sd = float(std_series.iloc[-1])
     if np.isnan(mid) or np.isnan(sd) or mid <= 0:
         return None
-
     lower = mid - (MBB_MULT * sd)
     upper = mid + (MBB_MULT * sd)
     step = (upper - lower) / 4.0
-
     return [
         ("קו 1 (תחתון)", lower),
         ("קו 2", lower + step),
@@ -126,54 +127,46 @@ def build_five_mbb_levels(closes: pd.Series):
     ]
 
 
-def get_levels_for_timeframe(timeframe: str):
-    if timeframe in MANUAL_LEVELS and len(MANUAL_LEVELS[timeframe]) == 5:
-        vals = MANUAL_LEVELS[timeframe]
-        labels = ["קו 1 (תחתון)", "קו 2", "קו 3 (אמצע)", "קו 4", "קו 5 (עליון)"]
-        return list(zip(labels, [float(v) for v in vals]))
-
-    closes = fetch_candles_for_tf(timeframe)
-    if closes is None or closes.empty:
-        return None
-    return build_five_mbb_levels(closes)
-
-
 def check_all_timeframes(spot_price: float | None):
     if not spot_price or spot_price <= 0:
+        log("No spot price in cycle")
         return
 
     hits = []
+    checked_tfs = []
 
     for tf in TIMEFRAMES:
-        levels = get_levels_for_timeframe(tf)
+        closes = fetch_closes_yf(tf)
+        if closes is None or closes.empty:
+            continue
+        levels = build_five_mbb_levels(closes)
         if not levels:
             continue
 
+        checked_tfs.append(tf)
         for label, level_val in levels:
             if level_val is None or level_val <= 0:
                 continue
-
             dist_pct = abs(spot_price - level_val) / level_val * 100.0
             key = f"XAUUSD:{tf}:{label}"
-
             if dist_pct <= BUFFER_PCT and not triggered_state.get(key, False):
                 triggered_state[key] = True
                 hits.append((tf, label, level_val, dist_pct))
             elif dist_pct > RESET_PCT:
                 triggered_state[key] = False
 
+    log(f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | Hits={len(hits)}")
+
     if not hits:
         return
 
     distinct_tfs = sorted({h[0] for h in hits}, key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99)
     is_confluence = len(distinct_tfs) >= 2
-
     header = (
         "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2)</b>"
         if is_confluence
         else "🚨 <b>התראת קרבה לנקודת MBB (34, 2)</b>"
     )
-
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
@@ -181,27 +174,28 @@ def check_all_timeframes(spot_price: float | None):
     ]
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
-
     lines.append("")
     for tf, label, level_val, dist_pct in hits:
         lines.append(
             f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (מרחק <b>{dist_pct:.3f}%</b>)"
         )
-
     send("\n".join(lines))
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
+    log("Starting full XAUUSD MBB bot across all timeframes...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
         f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
         f"הגדרות MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} | סף={BUFFER_PCT:.2f}% | איפוס={RESET_PCT:.2f}%"
     )
-
     while True:
-        spot = fetch_spot_price()
-        check_all_timeframes(spot)
+        try:
+            spot = fetch_spot_price()
+            check_all_timeframes(spot)
+        except Exception as e:
+            log(f"Loop error: {e}")
         time.sleep(CHECK_INTERVAL)
 
 
