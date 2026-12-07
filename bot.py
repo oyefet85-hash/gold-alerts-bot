@@ -24,6 +24,8 @@ YF_CHART_CFG = {
 
 MBB_LENGTH = 34
 MBB_MULT = 2.0
+RSI_LENGTH = 14
+RSI_RESET_DELTA = 3.0
 BUFFER_PCT = 0.05
 RESET_PCT = 0.50
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
@@ -111,7 +113,8 @@ def fetch_closes_yahoo_api(tf: str):
                 s = df["close"].resample(cfg["resample"]).last().dropna().astype(float)
             else:
                 s = df["close"].astype(float)
-            if len(s) >= MBB_LENGTH:
+            min_bars = max(MBB_LENGTH, RSI_LENGTH + 2)
+            if len(s) >= min_bars:
                 return s
         except Exception as e:
             log(f"Chart error ({tf} / {symbol}): {e}")
@@ -137,6 +140,24 @@ def build_five_mbb_levels(closes: pd.Series):
     ]
 
 
+def compute_rsi_pair(closes: pd.Series, period: int = RSI_LENGTH):
+    delta = closes.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.rolling(window=period, min_periods=period).mean()
+    avg_loss = loss.rolling(window=period, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi_series = 100.0 - (100.0 / (1.0 + rs))
+    rsi_series = rsi_series.dropna()
+    if len(rsi_series) < 2:
+        return None, None
+    curr_val = float(rsi_series.iloc[-1])
+    prev_val = float(rsi_series.iloc[-2])
+    if np.isnan(curr_val) or np.isnan(prev_val):
+        return None, None
+    return prev_val, curr_val
+
+
 def check_all_timeframes(spot_price: float | None):
     if not spot_price or spot_price <= 0:
         log("No spot price in cycle")
@@ -153,6 +174,9 @@ def check_all_timeframes(spot_price: float | None):
         if not levels:
             continue
 
+        prev_rsi, curr_rsi = compute_rsi_pair(closes, RSI_LENGTH)
+        rsi_text = f" | RSI: <b>{curr_rsi:.1f}</b>" if curr_rsi is not None else ""
+
         checked_tfs.append(tf)
         for label, level_val in levels:
             if level_val is None or level_val <= 0:
@@ -161,9 +185,29 @@ def check_all_timeframes(spot_price: float | None):
             key = f"XAUUSD:{tf}:{label}"
             if dist_pct <= BUFFER_PCT and not triggered_state.get(key, False):
                 triggered_state[key] = True
-                hits.append((tf, label, level_val, dist_pct))
+                line = f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (מרחק <b>{dist_pct:.3f}%</b>){rsi_text}"
+                hits.append((tf, line))
             elif dist_pct > RESET_PCT:
                 triggered_state[key] = False
+
+        if prev_rsi is not None and curr_rsi is not None:
+            cross_events = [
+                ("rsi_up_70", "חצה 70 למעלה", prev_rsi < 70.0 <= curr_rsi, curr_rsi < (70.0 - RSI_RESET_DELTA)),
+                ("rsi_down_70", "חצה 70 למטה", prev_rsi > 70.0 >= curr_rsi, curr_rsi > (70.0 + RSI_RESET_DELTA)),
+                ("rsi_up_30", "חצה 30 למעלה", prev_rsi < 30.0 <= curr_rsi, curr_rsi < (30.0 - RSI_RESET_DELTA)),
+                ("rsi_down_30", "חצה 30 למטה", prev_rsi > 30.0 >= curr_rsi, curr_rsi > (30.0 + RSI_RESET_DELTA)),
+            ]
+            for ev_key, desc, is_cross, is_reset in cross_events:
+                state_key = f"XAUUSD:{tf}:{ev_key}"
+                if is_cross and not triggered_state.get(state_key, False):
+                    triggered_state[state_key] = True
+                    line = (
+                        f"▸ <b>{tf}</b> — RSI({RSI_LENGTH}) {desc}: "
+                        f"<code>{prev_rsi:.1f}</code> → <b>{curr_rsi:.1f}</b>"
+                    )
+                    hits.append((tf, line))
+                elif is_reset:
+                    triggered_state[state_key] = False
 
     log(f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | Hits={len(hits)}")
 
@@ -173,32 +217,30 @@ def check_all_timeframes(spot_price: float | None):
     distinct_tfs = sorted({h[0] for h in hits}, key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99)
     is_confluence = len(distinct_tfs) >= 2
     header = (
-        "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2)</b>"
+        "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2 + RSI 14)</b>"
         if is_confluence
-        else "🚨 <b>התראת קרבה לנקודת MBB (34, 2)</b>"
+        else "🚨 <b>התראת נקודת מפתח (MBB 34, 2 + RSI 14)</b>"
     )
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
-        f"• סף התראה: <b>{BUFFER_PCT:.2f}%</b> | איפוס: <b>{RESET_PCT:.2f}%</b>",
+        f"• סף MBB: <b>{BUFFER_PCT:.2f}%</b> | איפוס MBB: <b>{RESET_PCT:.2f}%</b> | איפוס RSI: <b>±{RSI_RESET_DELTA:.1f}</b>",
     ]
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
     lines.append("")
-    for tf, label, level_val, dist_pct in hits:
-        lines.append(
-            f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (מרחק <b>{dist_pct:.3f}%</b>)"
-        )
+    for _, line in hits:
+        lines.append(line)
     send("\n".join(lines))
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting full XAUUSD MBB bot across all timeframes...")
+    log("Starting full XAUUSD MBB + RSI bot across all timeframes...")
     send(
-        "🟢 <b>XAUUSD MBB Bot Started</b>\n"
+        "🟢 <b>XAUUSD MBB + RSI Bot Started</b>\n"
         f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
-        f"הגדרות MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} | סף={BUFFER_PCT:.2f}% | איפוס={RESET_PCT:.2f}%"
+        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} (סף {BUFFER_PCT:.2f}%, איפוס {RESET_PCT:.2f}%) | RSI({RSI_LENGTH}) חציות 70/30"
     )
     while True:
         try:
