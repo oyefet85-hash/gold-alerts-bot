@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -9,34 +10,74 @@ import numpy as np
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
+# כל הטיימפריימים כולל חודש (1M), שבוע (1W), יום (1D) והנרות התוך-יומיים
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H", "30m", "15m"]
 MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# התאמה אופציונלית של קו 3
-LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
-LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
+# התאמה באחוזים לפי טיימפריים (ניתן לעקוף דרך TF_OFFSETS_PCT_JSON)
+DEFAULT_TF_OFFSET_PCT = {
+    "1M": 0.0,
+    "1W": 0.0,
+    "1D": 0.0,
+    "12H": 0.0,
+    "8H": 0.0,
+    "6H": 0.0,
+    "4H": 0.0,
+    "2H": 0.0,
+    "1H": 0.0,
+    "30m": 0.0,
+    "15m": 0.0,
+}
 
-# הכללת מחיר חי בנר האחרון (לנרות קצרים/שעתיים; 1M/1W משתמשים ביישור תאריכי)
+# התאמה בנקודות קבועות לפי טיימפריים (ניתן לעקוף דרך TF_OFFSETS_ABS_JSON)
+DEFAULT_TF_OFFSET_ABS = {
+    "1M": 0.0,
+    "1W": 0.0,
+    "1D": 0.0,
+    "12H": 0.0,
+    "8H": 0.0,
+    "6H": 0.0,
+    "4H": 0.0,
+    "2H": 0.0,
+    "1H": 0.0,
+    "30m": 0.0,
+    "15m": 28.0,
+}
+
+try:
+    _pct_env = json.loads(os.getenv("TF_OFFSETS_PCT_JSON", "{}"))
+    TF_OFFSET_PCT = {**DEFAULT_TF_OFFSET_PCT, **{k: float(v) for k, v in _pct_env.items()}}
+except Exception:
+    TF_OFFSET_PCT = DEFAULT_TF_OFFSET_PCT.copy()
+
+try:
+    _abs_env = json.loads(os.getenv("TF_OFFSETS_ABS_JSON", "{}"))
+    TF_OFFSET_ABS = {**DEFAULT_TF_OFFSET_ABS, **{k: float(v) for k, v in _abs_env.items()}}
+except Exception:
+    TF_OFFSET_ABS = DEFAULT_TF_OFFSET_ABS.copy()
+
+GLOBAL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
+GLOBAL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
+
 INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
 
-# התראת נקודת מפתח: בתוך ON_POINT_PCT או חצייה של קו 3
-ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
+# התראת נקודת מפתח: בתוך ON_POINT_PCT או חצייה של כל אחד מ-5 הקווים
+ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.02"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# ברירת מחדל: התראות נקודות מפתח בלבד
-SEND_L3_SNAPSHOT = os.getenv("SEND_L3_SNAPSHOT", "false").strip().lower() in ("1", "true", "yes", "on")
+SEND_SNAPSHOT = os.getenv("SEND_SNAPSHOT", os.getenv("SEND_L3_SNAPSHOT", "false")).strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
     tf.strip()
-    for tf in os.getenv("INSPECT_TFS", "1M,1W,1D,12H,8H,4H,2H,1H,30m,15m").split(",")
+    for tf in os.getenv("INSPECT_TFS", ",".join(TIMEFRAMES)).split(",")
     if tf.strip()
 ]
 
 CHART_CONFIG = {
-    "1M": {"interval": "1mo", "range": "10y", "cal_resample": "ME"},
+    "1M": {"interval": "1mo", "range": "15y", "cal_resample": "ME"},
     "1W": {"interval": "1wk", "range": "5y", "cal_resample": "W-SUN"},
     "1D": {"interval": "1d", "range": "2y"},
     "12H": {"interval": "1h", "range": "60d", "resample": "12h"},
@@ -53,9 +94,9 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
-triggered_l3_state = {}
+triggered_state = {}
 prev_spot_price = None
-last_l3_snapshot_sig = None
+last_snapshot_sig = None
 logged_cal_dates = set()
 cycle_num = 0
 
@@ -250,24 +291,33 @@ def fetch_tf_data(tf: str, spot_price: float | None):
     return None
 
 
-def apply_alignment(val: float) -> float:
-    return float(val * (1.0 + LEVEL_OFFSET_PCT / 100.0) + LEVEL_OFFSET_ABS)
+def apply_tf_alignment(val: float, tf: str) -> float:
+    pct = TF_OFFSET_PCT.get(tf, 0.0) + GLOBAL_OFFSET_PCT
+    pts = TF_OFFSET_ABS.get(tf, 0.0) + GLOBAL_OFFSET_ABS
+    return float(val * (1.0 + pct / 100.0) + pts)
 
 
-def calc_l3_line3(closes: pd.Series):
+def calc_five_lines(closes: pd.Series, tf: str):
     last_34 = closes.iloc[-MBB_LENGTH:]
     mid = float(last_34.mean())
     sd = float(last_34.std(ddof=1))
     if not np.isfinite(mid) or not np.isfinite(sd) or mid <= 0:
         return None
-    aligned_mid = apply_alignment(mid)
-    lower = apply_alignment(mid - (MBB_MULT * sd))
-    upper = apply_alignment(mid + (MBB_MULT * sd))
-    return {
-        "l3": aligned_mid,
-        "lower": lower,
-        "upper": upper,
-    }
+
+    half_mult = MBB_MULT / 2.0  # 1.0 כאשר MBB_MULT=2.0 -> חלוקה ל-5 קווים מדורגים
+    line1 = apply_tf_alignment(mid - (MBB_MULT * sd), tf)
+    line2 = apply_tf_alignment(mid - (half_mult * sd), tf)
+    line3 = apply_tf_alignment(mid, tf)
+    line4 = apply_tf_alignment(mid + (half_mult * sd), tf)
+    line5 = apply_tf_alignment(mid + (MBB_MULT * sd), tf)
+
+    return [
+        ("קו 1 (תחתון)", line1),
+        ("קו 2", line2),
+        ("קו 3 (אמצע)", line3),
+        ("קו 4", line4),
+        ("קו 5 (עליון)", line5),
+    ]
 
 
 def crossed_level(prev_price: float | None, curr_price: float, level_val: float) -> bool:
@@ -276,11 +326,11 @@ def crossed_level(prev_price: float | None, curr_price: float, level_val: float)
     return (prev_price - level_val) * (curr_price - level_val) <= 0.0
 
 
-def describe_technical_position(
-    spot_price: float, l3_val: float, ref_high: float, ref_low: float, is_cross: bool
+def describe_position(
+    spot_price: float, line_label: str, line_val: float, ref_high: float, ref_low: float, is_cross: bool
 ) -> str:
-    diff_pts = spot_price - l3_val
-    side = "מעל קו 3" if diff_pts > 0 else ("מתחת לקו 3" if diff_pts < 0 else "על קו 3")
+    diff_pts = spot_price - line_val
+    side = f"מעל {line_label}" if diff_pts > 0 else (f"מתחת ל-{line_label}" if diff_pts < 0 else f"על {line_label}")
     cross_txt = " (חצייה פעילה)" if is_cross else ""
 
     if spot_price > ref_high:
@@ -293,33 +343,35 @@ def describe_technical_position(
     return f"{side}{cross_txt} (<code>{diff_pts:+.3f}</code>) | {candle_pos}"
 
 
-def send_l3_snapshot(spot_price: float, tf_l3_map: dict):
-    global last_l3_snapshot_sig
-    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_l3_map]
+def send_snapshot(spot_price: float, tf_lines_map: dict):
+    global last_snapshot_sig
+    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_lines_map]
     if not target_tfs:
         return
 
-    sig = tuple((tf, round(tf_l3_map[tf]["l3"], 3)) for tf in target_tfs)
-    if sig == last_l3_snapshot_sig:
+    sig = tuple(
+        (tf, tuple((lbl, round(val, 3)) for lbl, val in tf_lines_map[tf]["lines"]))
+        for tf in target_tfs
+    )
+    if sig == last_snapshot_sig:
         return
-    last_l3_snapshot_sig = sig
+    last_snapshot_sig = sig
 
     lines = [
-        "🎯 <b>מיקום טכני לקו 3 (אמצע MBB 34) בכל הנרות</b>",
+        "📊 <b>מפת מצב מלאה — כל הנרות וכל 5 הקווים</b>",
         f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
-        info = tf_l3_map[tf]
-        l3_val = info["l3"]
-        dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
-        pos_txt = describe_technical_position(
-            spot_price, l3_val, info["ref_high"], info["ref_low"], False
-        )
+        info = tf_lines_map[tf]
         tag = " 👑" if tf in MAJOR_TFS else ""
-        lines.append(
-            f"• <b>{tf}{tag}:</b> קו 3 = <code>{l3_val:.3f}</code> | מרחק <code>{dist_pct:.3f}%</code> | {pos_txt}"
-        )
+        off_pct = TF_OFFSET_PCT.get(tf, 0.0) + GLOBAL_OFFSET_PCT
+        off_pts = TF_OFFSET_ABS.get(tf, 0.0) + GLOBAL_OFFSET_ABS
+        lines.append(f"<b>{tf}{tag}</b> (התאמה <code>{off_pct:+.2f}%</code> | <code>{off_pts:+.2f}</code>):")
+        for lbl, val in info["lines"]:
+            dist_pct = abs(spot_price - val) / val * 100.0
+            pos_txt = describe_position(spot_price, lbl, val, info["ref_high"], info["ref_low"], False)
+            lines.append(f"  • {lbl}: <code>{val:.3f}</code> (מרחק <code>{dist_pct:.3f}%</code>) | {pos_txt}")
 
     send("\n".join(lines).strip())
 
@@ -332,90 +384,91 @@ def check_all_timeframes(spot_price: float | None):
         log(f"[Cycle {cycle_num}] No valid spot price")
         return
 
-    l3_hits = []
+    hits = []
     checked_tfs = []
-    tf_l3_map = {}
+    tf_lines_map = {}
 
     for tf in TIMEFRAMES:
         tf_data = fetch_tf_data(tf, spot_price)
         if not tf_data:
             continue
-        l3_info = calc_l3_line3(tf_data["closes"])
-        if not l3_info:
+        lines_list = calc_five_lines(tf_data["closes"], tf)
+        if not lines_list:
             continue
 
-        l3_val = l3_info["l3"]
-        tf_l3_map[tf] = {
-            "l3": l3_val,
-            "lower": l3_info["lower"],
-            "upper": l3_info["upper"],
+        tf_lines_map[tf] = {
+            "lines": lines_list,
             "ref_high": tf_data["ref_high"],
             "ref_low": tf_data["ref_low"],
         }
         checked_tfs.append(tf)
 
+        l3_val = lines_list[2][1]
         if tf in INSPECT_TFS:
-            dist = abs(spot_price - l3_val) / l3_val * 100.0
-            log(f"[Cycle {cycle_num}][{tf}] L3={l3_val:.3f} (dist={dist:.3f}%)")
+            dist_l3 = abs(spot_price - l3_val) / l3_val * 100.0
+            log(f"[Cycle {cycle_num}][{tf}] L3={l3_val:.3f} (dist={dist_l3:.3f}%)")
 
         if INSPECT_ONLY_MODE:
             continue
 
-        dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
-        did_cross = crossed_level(prev_spot_price, spot_price, l3_val)
-        is_hit = dist_pct <= ON_POINT_PCT or did_cross
+        for line_label, line_val in lines_list:
+            dist_pct = abs(spot_price - line_val) / line_val * 100.0
+            did_cross = crossed_level(prev_spot_price, spot_price, line_val)
+            is_hit = dist_pct <= ON_POINT_PCT or did_cross
 
-        key = f"XAUUSD:{tf}:L3"
-        active = bool(triggered_l3_state.get(key, False))
+            key = f"XAUUSD:{tf}:{line_label}"
+            active = bool(triggered_state.get(key, False))
 
-        if is_hit and not active:
-            triggered_l3_state[key] = True
-            l3_hits.append(
-                (
-                    tf,
-                    l3_val,
-                    dist_pct,
-                    tf in MAJOR_TFS,
-                    did_cross,
-                    tf_data["ref_high"],
-                    tf_data["ref_low"],
+            if is_hit and not active:
+                triggered_state[key] = True
+                hits.append(
+                    (
+                        tf,
+                        line_label,
+                        line_val,
+                        dist_pct,
+                        tf in MAJOR_TFS,
+                        did_cross,
+                        tf_data["ref_high"],
+                        tf_data["ref_low"],
+                    )
                 )
-            )
-        elif dist_pct > RESET_PCT and active:
-            triggered_l3_state[key] = False
+            elif dist_pct > RESET_PCT and active:
+                triggered_state[key] = False
 
     log(
         f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)}/{len(TIMEFRAMES)} | "
-        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'L3_KEY_ALERTS'} | Hits={len(l3_hits)}"
+        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'FIVE_LINES_ALERTS'} | Hits={len(hits)}"
     )
     prev_spot_price = spot_price
 
-    if SEND_L3_SNAPSHOT or INSPECT_ONLY_MODE:
-        send_l3_snapshot(spot_price, tf_l3_map)
+    if SEND_SNAPSHOT or INSPECT_ONLY_MODE:
+        send_snapshot(spot_price, tf_lines_map)
 
-    if INSPECT_ONLY_MODE or not l3_hits:
+    if INSPECT_ONLY_MODE or not hits:
         return
 
-    has_major = any(h[3] for h in l3_hits)
-    is_confluence = len(l3_hits) >= 2
+    has_major = any(h[4] for h in hits)
+    is_confluence = len(hits) >= 2
     if has_major:
-        header = "👑🚨 <b>התראת נקודת מפתח — קו 3 בנר גדול (1M/1W/1D)</b>"
+        header = "👑🚨 <b>התראת נקודת מפתח — נר גדול (1M/1W/1D)</b>"
     elif is_confluence:
-        header = "🔥 <b>קונפלואנס בקו 3 — כמה טיימפריימים במקביל</b>"
+        header = "🔥 <b>קונפלואנס בכמה קווים/נרות במקביל</b>"
     else:
-        header = "🎯 <b>התראת נקודת מפתח — קו 3 (אמצע MBB 34)</b>"
+        header = "🎯 <b>התראת נקודת מפתח — 5 קווי MBB (34, 2)</b>"
 
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
-        f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
+        f"• שלב זיהוי: סף <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
         "",
     ]
-    for tf, l3_val, dist_pct, is_major, did_cross, ref_high, ref_low in l3_hits:
+    for tf, line_label, line_val, dist_pct, is_major, did_cross, ref_high, ref_low in hits:
         badge = " [נר גדול 👑]" if is_major else ""
-        pos_txt = describe_technical_position(spot_price, l3_val, ref_high, ref_low, did_cross)
+        stage_txt = "חצייה" if did_cross else "קרבה לנקודה"
+        pos_txt = describe_position(spot_price, line_label, line_val, ref_high, ref_low, did_cross)
         lines.append(
-            f"▸ <b>{tf}{badge}</b> — קו 3: <code>{l3_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)\n"
+            f"▸ <b>{tf}{badge}</b> — <b>{line_label}</b>: <code>{line_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b> | {stage_txt})\n"
             f"   מיקום טכני: {pos_txt}"
         )
 
@@ -424,11 +477,11 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD L3 Key-Level Bot...")
+    log("Starting XAUUSD 5-Lines Key-Level Bot...")
     send(
-        "🟢 <b>XAUUSD L3 Key-Level Bot Started</b>\n"
+        "🟢 <b>XAUUSD Key-Level Bot Started (5 Lines & All TFs)</b>\n"
         f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>"
+        f"קווים: <b>קו 1 עד קו 5</b> | סף: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>"
     )
     while True:
         try:
