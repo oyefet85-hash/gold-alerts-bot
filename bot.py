@@ -5,7 +5,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
 import numpy as np
-import yfinance as yf
 
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
@@ -16,18 +15,6 @@ MBB_MULT = 2.0
 BUFFER_PCT = 0.05
 RESET_PCT = 0.50
 CHECK_INTERVAL = 120
-
-YF_MAP = {
-    "1M": {"interval": "1mo", "period": "10y"},
-    "1W": {"interval": "1wk", "period": "5y"},
-    "1D": {"interval": "1d", "period": "2y"},
-    "12H": {"interval": "1h", "period": "60d", "resample": "12h"},
-    "8H": {"interval": "1h", "period": "60d", "resample": "8h"},
-    "6H": {"interval": "1h", "period": "60d", "resample": "6h"},
-    "4H": {"interval": "1h", "period": "60d", "resample": "4h"},
-    "2H": {"interval": "1h", "period": "60d", "resample": "2h"},
-    "1H": {"interval": "1h", "period": "60d"},
-}
 
 triggered_state = {}
 
@@ -91,31 +78,56 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_yf(tf: str):
-    cfg = YF_MAP.get(tf)
-    if not cfg:
-        return None
-    for ticker in ["GC=F", "XAUUSD=X"]:
+def fetch_closes_from_stooq(tf: str):
+    interval_map = {
+        "1M": "m",
+        "1W": "w",
+        "1D": "d",
+        "12H": "60",
+        "8H": "60",
+        "6H": "60",
+        "4H": "60",
+        "2H": "60",
+        "1H": "60",
+    }
+    resample_map = {
+        "12H": "12h",
+        "8H": "8h",
+        "6H": "6h",
+        "4H": "4h",
+        "2H": "2h",
+    }
+    iv = interval_map.get(tf, "60")
+    for sym in ["xauusd", "gc.f"]:
         try:
-            df = yf.download(
-                ticker,
-                interval=cfg["interval"],
-                period=cfg["period"],
-                progress=False,
-                auto_adjust=False,
-            )
-            if df is None or df.empty:
+            url = f"https://stooq.com/q/d/l/?s={sym}&i={iv}" if iv in ("d", "w", "m") else f"https://stooq.com/q/l/?s={sym}&i={iv}"
+            r = requests.get(url, timeout=15)
+            r.raise_for_status()
+            lines = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
+            if len(lines) < 2:
                 continue
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            df = df.dropna(subset=["Close"])
-            if "resample" in cfg:
-                df = df.resample(cfg["resample"]).agg({"Close": "last"}).dropna(subset=["Close"])
-            closes = df["Close"].astype(float)
+            rows = []
+            for ln in lines[1:]:
+                parts = ln.split(",")
+                if len(parts) >= 5:
+                    try:
+                        close_val = float(parts[4])
+                        if close_val > 0:
+                            rows.append(close_val)
+                    except ValueError:
+                        continue
+            if not rows:
+                continue
+            closes = pd.Series(rows, dtype=float)
+            if tf in resample_map:
+                rule = resample_map[tf]
+                idx = pd.date_range(end=pd.Timestamp.utcnow(), periods=len(closes), freq="1h")
+                df = pd.DataFrame({"Close": closes.values}, index=idx)
+                closes = df["Close"].resample(rule).last().dropna()
             if len(closes) >= MBB_LENGTH:
                 return closes
         except Exception as e:
-            log(f"YF error ({tf} / {ticker}): {e}")
+            log(f"Stooq error ({tf} / {sym}): {e}")
     return None
 
 
@@ -148,7 +160,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_yf(tf)
+        closes = fetch_closes_from_stooq(tf)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
