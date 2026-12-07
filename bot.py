@@ -15,6 +15,9 @@ MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
+# נרות שבהם קו 3 של הבוט פגע בקו 4 בגרף -> מורידים מדרגה אחת (1.0 * sd) מהבסיס
+SHIFT_MINUS_ONE_SD_TFS = {"4H", "8H", "12H", "1D", "1W", "1M"}
+
 # הפרש קבוע בנקודות לכל נר (גרף פחות בוט), ניתן לעדכון דרך TF_OFFSETS_ABS_JSON
 DEFAULT_TF_OFFSET_ABS = {
     "1M": 1135.30,
@@ -46,12 +49,10 @@ except Exception:
 
 INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
 
-# התראת נקודת מפתח: בתוך ON_POINT_PCT או חצייה של כל אחד מ-5 הקווים
 ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.02"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# הודעה ראשונית לכל נר עם כל 5 הרמות (נשלח פעם אחת בעלייה אם מופעל)
 SEND_INITIAL_PER_TF = os.getenv("SEND_INITIAL_PER_TF", "true").strip().lower() in ("1", "true", "yes", "on")
 SEND_SNAPSHOT = os.getenv("SEND_SNAPSHOT", os.getenv("SEND_L3_SNAPSHOT", "false")).strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
@@ -290,13 +291,16 @@ def calc_five_lines(closes: pd.Series, tf: str):
     if not np.isfinite(mid) or not np.isfinite(sd) or mid <= 0:
         return None
 
+    # אם קו 3 בבוט יצא קו 4 בגרף, מורידים מדרגה אחת (-1.0 * sd) מהאמצע כדי ליישר לקו 3 בגרף
+    base_mid = mid - sd if tf in SHIFT_MINUS_ONE_SD_TFS else mid
     half_mult = MBB_MULT / 2.0
+
     return [
-        ("קו 1 (תחתון)", apply_tf_offset(mid - (MBB_MULT * sd), tf)),
-        ("קו 2", apply_tf_offset(mid - (half_mult * sd), tf)),
-        ("קו 3 (אמצע)", apply_tf_offset(mid, tf)),
-        ("קו 4", apply_tf_offset(mid + (half_mult * sd), tf)),
-        ("קו 5 (עליון)", apply_tf_offset(mid + (MBB_MULT * sd), tf)),
+        ("קו 1 (תחתון)", apply_tf_offset(base_mid - (MBB_MULT * sd), tf)),
+        ("קו 2", apply_tf_offset(base_mid - (half_mult * sd), tf)),
+        ("קו 3 (אמצע)", apply_tf_offset(base_mid, tf)),
+        ("קו 4", apply_tf_offset(base_mid + (half_mult * sd), tf)),
+        ("קו 5 (עליון)", apply_tf_offset(base_mid + (MBB_MULT * sd), tf)),
     ]
 
 
@@ -344,6 +348,7 @@ def send_initial_per_timeframe(spot_price: float, tf_lines_map: dict):
             continue
         tag = " [נר גדול 👑]" if tf in MAJOR_TFS else ""
         off_pts = TF_OFFSET_ABS.get(tf, 0.0)
+        shift_note = " | יישור מדרגה (-1SD)" if tf in SHIFT_MINUS_ONE_SD_TFS else ""
         lines_txt = []
         for lbl, val in info["lines"]:
             dist_pct = abs(spot_price - val) / val * 100.0
@@ -353,7 +358,7 @@ def send_initial_per_timeframe(spot_price: float, tf_lines_map: dict):
         msg = (
             f"📋 <b>בדיקה ראשונית — {tf}{tag} (כל 5 הרמות)</b>\n"
             f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>\n"
-            f"• הפרש קבוע לנר: <code>{off_pts:+.2f}</code>\n"
+            f"• הפרש קבוע לנר: <code>{off_pts:+.2f}</code>{shift_note}\n"
             f"{chr(10).join(lines_txt)}"
         )
         send(msg)
@@ -489,11 +494,11 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD 5-Lines Initial Alert Bot...")
+    log("Starting XAUUSD 5-Lines Aligned Bot...")
     send(
         "🟢 <b>XAUUSD 5-Lines Alert Bot Started</b>\n"
         f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"הודעה ראשונית לכל נר עם <b>כל 5 הרמות</b> מופעלת | סף התראה: <b>{ON_POINT_PCT:.2f}%</b>"
+        f"יישור מדרגה (-1SD) מופעל ב: <b>{', '.join(sorted(SHIFT_MINUS_ONE_SD_TFS))}</b> | סף: <b>{ON_POINT_PCT:.2f}%</b>"
     )
     while True:
         try:
