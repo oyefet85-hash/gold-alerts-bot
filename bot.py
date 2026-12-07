@@ -10,25 +10,28 @@ TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H", "30m", "15m"]
+MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# התאמת רמות לקו 3 שבגרף (למשל -0.63 או -23.5)
+# התאמת קו 3 לקראת הגרף (למשל -0.60 או -20.0)
 LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
 LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
 
-# נקודת מפתח: 0.01% מהרמה או חציית הרמה עצמה
+# אפשרות לבדוק הכללת מחיר חי בנר האחרון
+INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
+
+# התראת נקודת מפתח על קו 3: בתוך ON_POINT_PCT או חצייה של קו 3
 ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# מצב בדיקה ויישור רמות לטלגרם
+# מצב בדיקת קו 3 בלבד או התראות נקודות מפתח
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
-SEND_LEVELS_SNAPSHOT = os.getenv("SEND_LEVELS_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
-L3_ONLY_SNAPSHOT = os.getenv("L3_ONLY_SNAPSHOT", "false").strip().lower() in ("1", "true", "yes", "on")
+SEND_L3_SNAPSHOT = os.getenv("SEND_L3_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
     tf.strip()
-    for tf in os.getenv("INSPECT_TFS", "8H,4H,1H,30m,15m").split(",")
+    for tf in os.getenv("INSPECT_TFS", "1M,1W,1D,12H,8H,4H,2H,1H,30m,15m").split(",")
     if tf.strip()
 ]
 
@@ -50,9 +53,9 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
-triggered_state = {}
+triggered_l3_state = {}
 prev_spot_price = None
-last_snapshot_sig = None
+last_l3_snapshot_sig = None
 cycle_num = 0
 
 
@@ -137,7 +140,7 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closed_series(tf: str):
+def fetch_series_for_l3(tf: str, spot_price: float | None):
     cfg = CHART_CONFIG.get(tf)
     if not cfg:
         return None, None
@@ -181,81 +184,77 @@ def fetch_closed_series(tf: str):
             return None, None
 
         closed_series = series.iloc[:-1].astype(float)
-        if len(closed_series) >= MBB_LENGTH:
-            last_closed_ts = closed_series.index[-1].strftime("%Y-%m-%d %H:%M UTC")
-            return closed_series, last_closed_ts
+        if len(closed_series) < MBB_LENGTH:
+            return None, None
+
+        if INCLUDE_LIVE_CANDLE and spot_price is not None and np.isfinite(spot_price) and spot_price > 0:
+            live_series = pd.concat(
+                [closed_series.iloc[-(MBB_LENGTH - 1):], pd.Series([float(spot_price)])],
+                ignore_index=True,
+            )
+            return live_series, "LIVE+CLOSED"
+
+        last_closed_ts = closed_series.index[-1].strftime("%Y-%m-%d %H:%M UTC")
+        return closed_series, last_closed_ts
     except Exception as e:
         log(f"Chart error ({tf}): {e}")
     return None, None
 
 
 def apply_alignment(val: float) -> float:
-    adjusted = val * (1.0 + LEVEL_OFFSET_PCT / 100.0) + LEVEL_OFFSET_ABS
-    return float(adjusted)
+    return float(val * (1.0 + LEVEL_OFFSET_PCT / 100.0) + LEVEL_OFFSET_ABS)
 
 
-def build_five_mbb_levels(closed_closes: pd.Series):
-    last_34 = closed_closes.iloc[-MBB_LENGTH:]
+def calc_l3_line3(closes: pd.Series):
+    last_34 = closes.iloc[-MBB_LENGTH:]
     mid = float(last_34.mean())
     sd = float(last_34.std(ddof=1))
     if not np.isfinite(mid) or not np.isfinite(sd) or mid <= 0:
         return None
-    lower = mid - (MBB_MULT * sd)
-    upper = mid + (MBB_MULT * sd)
-    step = (upper - lower) / 4.0
-    raw_levels = [
-        ("תחתון", lower),
-        ("רמה 2", lower + step),
-        ("אמצע (SMA 34)", mid),
-        ("רמה 4", mid + step),
-        ("עליון", upper),
-    ]
-    adjusted_levels = [(label, apply_alignment(val)) for label, val in raw_levels]
-    return sorted(adjusted_levels, key=lambda x: x[1])
-
-
-def send_levels_snapshot(spot_price: float, tf_data_map: dict):
-    global last_snapshot_sig
-    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_data_map]
-    if not target_tfs:
-        return
-
-    sig = tuple(
-        (tf, tuple(round(val, 3) for _, val in tf_data_map[tf]["levels"]))
-        for tf in target_tfs
-    )
-    if sig == last_snapshot_sig:
-        return
-    last_snapshot_sig = sig
-
-    lines = [
-        "📐 <b>בדיקת קו 3 (אמצע) ורמות MBB (34, 2)</b>",
-        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
-        f"• התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code>",
-        "",
-    ]
-    for tf in target_tfs:
-        levels = tf_data_map[tf]["levels"]
-        last_ts = tf_data_map[tf]["last_ts"]
-        mid_val = levels[2][1]
-        mid_dist = abs(spot_price - mid_val) / mid_val * 100.0
-        lines.append(f"<b>נר {tf}</b> (נר סגור אחרון: <code>{last_ts}</code>)")
-        lines.append(f"  ★ <b>קו 3 (אמצע):</b> <code>{mid_val:.3f}</code> (מרחק <code>{mid_dist:.3f}%</code>)")
-        if not L3_ONLY_SNAPSHOT:
-            for idx, (label, val) in enumerate(levels, start=1):
-                if idx == 3:
-                    continue
-                dist_pct = abs(spot_price - val) / val * 100.0
-                lines.append(f"  קו {idx} ({label}): <code>{val:.3f}</code> ({dist_pct:.3f}%)")
-        lines.append("")
-
-    send("\n".join(lines).strip())
+    aligned_mid = apply_alignment(mid)
+    lower = apply_alignment(mid - (MBB_MULT * sd))
+    upper = apply_alignment(mid + (MBB_MULT * sd))
+    return {
+        "l3": aligned_mid,
+        "lower": lower,
+        "upper": upper,
+    }
 
 
 def crossed_level(prev_price: float | None, curr_price: float, level_val: float) -> bool:
     if prev_price is None or prev_price <= 0:
         return False
     return (prev_price - level_val) * (curr_price - level_val) <= 0.0
+
+
+def send_l3_snapshot(spot_price: float, tf_l3_map: dict):
+    global last_l3_snapshot_sig
+    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_l3_map]
+    if not target_tfs:
+        return
+
+    sig = tuple((tf, round(tf_l3_map[tf]["l3"], 3)) for tf in target_tfs)
+    if sig == last_l3_snapshot_sig:
+        return
+    last_l3_snapshot_sig = sig
+
+    lines = [
+        "🎯 <b>מפת קו 3 (אמצע MBB 34) בכל הנרות</b>",
+        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
+        f"• התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code> | נר חי: <code>{'ON' if INCLUDE_LIVE_CANDLE else 'OFF'}</code>",
+        "",
+    ]
+    for tf in target_tfs:
+        info = tf_l3_map[tf]
+        l3_val = info["l3"]
+        dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
+        tag = " 👑" if tf in MAJOR_TFS else ""
+        lines.append(
+            f"• <b>{tf}{tag}:</b> קו 3 = <code>{l3_val:.3f}</code> "
+            f"(מרחק <code>{dist_pct:.3f}%</code> | <code>{info['ref']}</code>)"
+        )
+
+    send("\n".join(lines).strip())
 
 
 def check_all_timeframes(spot_price: float | None):
@@ -266,90 +265,89 @@ def check_all_timeframes(spot_price: float | None):
         log(f"[Cycle {cycle_num}] No valid spot price")
         return
 
-    hits = []
+    l3_hits = []
     checked_tfs = []
-    tf_data_map = {}
+    tf_l3_map = {}
 
     for tf in TIMEFRAMES:
-        closed_closes, last_ts = fetch_closed_series(tf)
-        if closed_closes is None or closed_closes.empty:
+        series, ref_label = fetch_series_for_l3(tf, spot_price)
+        if series is None or series.empty:
             continue
-        levels = build_five_mbb_levels(closed_closes)
-        if not levels:
+        l3_info = calc_l3_line3(series)
+        if not l3_info:
             continue
 
-        tf_data_map[tf] = {"levels": levels, "last_ts": last_ts}
+        l3_val = l3_info["l3"]
+        tf_l3_map[tf] = {
+            "l3": l3_val,
+            "lower": l3_info["lower"],
+            "upper": l3_info["upper"],
+            "ref": ref_label,
+        }
         checked_tfs.append(tf)
 
         if tf in INSPECT_TFS:
-            mid_val = levels[2][1]
-            summary = " | ".join(f"L{i}={v:.3f}" for i, (_, v) in enumerate(levels, start=1))
-            log(f"[Cycle {cycle_num}][{tf}][last={last_ts}] L3={mid_val:.3f} || {summary}")
+            dist = abs(spot_price - l3_val) / l3_val * 100.0
+            log(f"[Cycle {cycle_num}][{tf}][{ref_label}] L3={l3_val:.3f} (dist={dist:.3f}%)")
 
         if INSPECT_ONLY_MODE:
             continue
 
-        for idx, (label, level_val) in enumerate(levels, start=1):
-            if level_val is None or not np.isfinite(level_val) or level_val <= 0:
-                continue
-            dist_pct = abs(spot_price - level_val) / level_val * 100.0
-            is_key_hit = dist_pct <= ON_POINT_PCT or crossed_level(
-                prev_spot_price, spot_price, level_val
-            )
+        dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
+        is_hit = dist_pct <= ON_POINT_PCT or crossed_level(prev_spot_price, spot_price, l3_val)
 
-            key = f"XAUUSD:{tf}:L{idx}"
-            currently_triggered = bool(triggered_state.get(key, False))
+        key = f"XAUUSD:{tf}:L3"
+        active = bool(triggered_l3_state.get(key, False))
 
-            if is_key_hit and not currently_triggered:
-                triggered_state[key] = True
-                hits.append((tf, f"קו {idx} ({label})", level_val, dist_pct))
-            elif dist_pct > RESET_PCT and currently_triggered:
-                triggered_state[key] = False
+        if is_hit and not active:
+            triggered_l3_state[key] = True
+            l3_hits.append((tf, l3_val, dist_pct, tf in MAJOR_TFS))
+        elif dist_pct > RESET_PCT and active:
+            triggered_l3_state[key] = False
 
     log(
         f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)}/{len(TIMEFRAMES)} | "
-        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'KEY_ALERTS'} | Hits={len(hits)}"
+        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'L3_KEY_ALERTS'} | Hits={len(l3_hits)}"
     )
     prev_spot_price = spot_price
 
-    if SEND_LEVELS_SNAPSHOT or INSPECT_ONLY_MODE:
-        send_levels_snapshot(spot_price, tf_data_map)
+    if SEND_L3_SNAPSHOT or INSPECT_ONLY_MODE:
+        send_l3_snapshot(spot_price, tf_l3_map)
 
-    if INSPECT_ONLY_MODE or not hits:
+    if INSPECT_ONLY_MODE or not l3_hits:
         return
 
-    distinct_tfs = sorted(
-        {h[0] for h in hits},
-        key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99,
-    )
-    is_confluence = len(distinct_tfs) >= 2
-    header = (
-        "🔥 <b>קונפלואנס בנקודת מפתח MBB (34, 2)</b>"
-        if is_confluence
-        else "🎯 <b>התראת נקודת מפתח MBB (34, 2)</b>"
-    )
+    has_major = any(h[3] for h in l3_hits)
+    is_confluence = len(l3_hits) >= 2
+    if has_major:
+        header = "👑🚨 <b>התראת נקודת מפתח — קו 3 בנר גדול (1M/1W/1D)</b>"
+    elif is_confluence:
+        header = "🔥 <b>קונפלואנס בקו 3 — כמה טיימפריימים במקביל</b>"
+    else:
+        header = "🎯 <b>התראת נקודת מפתח — קו 3 (אמצע MBB 34)</b>"
+
     lines = [
         header,
-        f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
+        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
         f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
+        "",
     ]
-    if is_confluence:
-        lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
-    lines.append("")
-    for tf, level_name, level_val, dist_pct in hits:
+    for tf, l3_val, dist_pct, is_major in l3_hits:
+        badge = " [נר גדול 👑]" if is_major else ""
         lines.append(
-            f"▸ <b>{tf}</b> — {level_name}: <code>{level_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)"
+            f"▸ <b>{tf}{badge}</b> — קו 3: <code>{l3_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)"
         )
+
     send("\n".join(lines))
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD MBB key-level bot...")
+    log("Starting XAUUSD L3 key-level bot...")
     send(
-        "🟢 <b>XAUUSD MBB Bot Started</b>\n"
-        f"טיימפריימים: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code>"
+        "🟢 <b>XAUUSD L3 Key-Level Bot Started</b>\n"
+        f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
+        f"התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code> | נר חי: <code>{'ON' if INCLUDE_LIVE_CANDLE else 'OFF'}</code>"
     )
     while True:
         try:
