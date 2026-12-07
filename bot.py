@@ -8,25 +8,28 @@ import numpy as np
 
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
-TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 BUFFER_PCT = 0.15
 RESET_PCT = 0.50
-CHECK_INTERVAL = 120
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
-TD_INTERVAL_MAP = {
-    "1M": "1month",
-    "1W": "1week",
-    "1D": "1day",
-    "12H": "12h",
-    "8H": "8h",
-    "6H": "6h",
-    "4H": "4h",
-    "2H": "2h",
-    "1H": "1h",
+CHART_CONFIG = {
+    "1M": {"interval": "1mo", "range": "10y"},
+    "1W": {"interval": "1wk", "range": "5y"},
+    "1D": {"interval": "1d", "range": "2y"},
+    "12H": {"interval": "1h", "range": "60d", "resample": "12h"},
+    "8H": {"interval": "1h", "range": "60d", "resample": "8h"},
+    "6H": {"interval": "1h", "range": "60d", "resample": "6h"},
+    "4H": {"interval": "1h", "range": "60d", "resample": "4h"},
+    "2H": {"interval": "1h", "range": "60d", "resample": "2h"},
+    "1H": {"interval": "1h", "range": "60d"},
+}
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
 triggered_state = {}
@@ -81,7 +84,7 @@ def fetch_spot_price():
     ]
     for url, parser in endpoints:
         try:
-            r = requests.get(url, timeout=12)
+            r = requests.get(url, headers=HEADERS, timeout=12)
             r.raise_for_status()
             val = parser(r.json())
             if val and val > 0:
@@ -91,36 +94,57 @@ def fetch_spot_price():
     return None
 
 
-def fetch_real_candles(tf: str, spot_price: float | None):
-    interval = TD_INTERVAL_MAP.get(tf)
-    if not interval:
+def fetch_closes_tf(tf: str, spot_price: float | None):
+    cfg = CHART_CONFIG.get(tf)
+    if not cfg:
         return None
 
-    # אם הוגדר מפתח TwelveData בסביבה של Render, נמשוך נרות אמיתיים לטיימפריים
-    if TWELVEDATA_API_KEY:
+    for symbol in ["GC=F", "XAUUSD=X"]:
         try:
+            encoded_sym = requests.utils.quote(symbol, safe="")
             url = (
-                "https://api.twelvedata.com/time_series"
-                f"?symbol=XAU/USD&interval={interval}&outputsize=120&apikey={TWELVEDATA_API_KEY}"
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}"
+                f"?interval={cfg['interval']}&range={cfg['range']}"
             )
-            r = requests.get(url, timeout=12)
+            r = requests.get(url, headers=HEADERS, timeout=12)
             r.raise_for_status()
-            data = r.json()
-            values = data.get("values")
-            if isinstance(values, list) and len(values) >= MBB_LENGTH:
-                closes = [
-                    float(item["close"])
-                    for item in reversed(values)
-                    if "close" in item and float(item["close"]) > 0
-                ]
-                if spot_price and spot_price > 0 and closes:
-                    closes[-1] = float(spot_price)
-                if len(closes) >= MBB_LENGTH:
-                    return pd.Series(closes, dtype=float)
-        except Exception as e:
-            log(f"Candle source error ({tf}): {e}")
+            payload = r.json()
+            result_list = payload.get("chart", {}).get("result") or []
+            if not result_list:
+                continue
 
-    # ללא נרות אמיתיים לטיימפריים זה מדלגים כדי לא לייצר נר ארוך מזויף
+            res = result_list[0]
+            timestamps = res.get("timestamp") or []
+            quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
+            raw_closes = quotes.get("close") or []
+
+            if not timestamps or not raw_closes:
+                continue
+
+            df = pd.DataFrame(
+                {
+                    "dt": pd.to_datetime(timestamps, unit="s", utc=True),
+                    "Close": raw_closes,
+                }
+            ).dropna(subset=["Close"])
+
+            df["Close"] = df["Close"].astype(float)
+            df = df[df["Close"] > 0]
+            if df.empty:
+                continue
+
+            df = df.set_index("dt")
+            if "resample" in cfg:
+                df = df["Close"].resample(cfg["resample"]).last().dropna()
+            else:
+                df = df["Close"]
+
+            closes = df.astype(float)
+            if len(closes) >= MBB_LENGTH:
+                return closes
+        except Exception as e:
+            log(f"Chart error ({tf} / {symbol}): {e}")
+
     return None
 
 
@@ -153,7 +177,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_real_candles(tf, spot_price)
+        closes = fetch_closes_tf(tf, spot_price)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
