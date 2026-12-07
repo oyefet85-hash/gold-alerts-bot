@@ -16,19 +16,8 @@ BUFFER_PCT = 0.15
 RESET_PCT = 0.50
 CHECK_INTERVAL = 120
 
-BINANCE_INTERVAL_MAP = {
-    "1M": "1M",
-    "1W": "1w",
-    "1D": "1d",
-    "12H": "12h",
-    "8H": "8h",
-    "6H": "6h",
-    "4H": "4h",
-    "2H": "2h",
-    "1H": "1h",
-}
-
 triggered_state = {}
+spot_history = []
 
 
 def log(msg: str):
@@ -77,10 +66,6 @@ def fetch_spot_price():
             if d.get("items") and "xauPrice" in d["items"][0]
             else None,
         ),
-        (
-            "https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT",
-            lambda d: float(d["price"]) if "price" in d else None,
-        ),
     ]
     for url, parser in endpoints:
         try:
@@ -94,25 +79,34 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_binance(tf: str):
-    interval = BINANCE_INTERVAL_MAP.get(tf)
-    if not interval:
-        return None
+def fetch_closes_xau(tf: str, spot_price: float | None):
+    if spot_price and spot_price > 0:
+        if not spot_history or abs(spot_history[-1] - spot_price) > 0:
+            spot_history.append(float(spot_price))
+            if len(spot_history) > 400:
+                del spot_history[0]
+
     try:
-        url = (
-            f"https://api.binance.com/api/v3/klines"
-            f"?symbol=PAXGUSDT&interval={interval}&limit=120"
+        r = requests.get(
+            "https://api.frankfurter.app/timeseries?from=XAU&to=USD&amount=1",
+            timeout=10,
         )
-        r = requests.get(url, timeout=12)
         r.raise_for_status()
-        data = r.json()
-        if not isinstance(data, list) or len(data) < MBB_LENGTH:
-            return None
-        closes = [float(row[4]) for row in data if len(row) > 4 and float(row[4]) > 0]
-        if len(closes) >= MBB_LENGTH:
-            return pd.Series(closes, dtype=float)
+        rates = r.json().get("rates", {})
+        vals = [
+            float(v["USD"])
+            for _, v in sorted(rates.items())
+            if isinstance(v, dict) and "USD" in v and float(v["USD"]) > 0
+        ]
+        if spot_price and spot_price > 0:
+            vals.append(float(spot_price))
+        if len(vals) >= MBB_LENGTH:
+            return pd.Series(vals, dtype=float)
     except Exception as e:
-        log(f"Klines error ({tf}): {e}")
+        log(f"History error ({tf}): {e}")
+
+    if len(spot_history) >= MBB_LENGTH:
+        return pd.Series(spot_history, dtype=float)
     return None
 
 
@@ -145,7 +139,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_binance(tf)
+        closes = fetch_closes_xau(tf, spot_price)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
