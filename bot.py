@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import threading
@@ -5,38 +6,59 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
 import numpy as np
+import yfinance as yf
 
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
-YF_CHART_CFG = {
-    "1M": {"interval": "1mo", "range": "10y", "resample": None},
-    "1W": {"interval": "1wk", "range": "5y", "resample": None},
-    "1D": {"interval": "1d", "range": "2y", "resample": None},
-    "12H": {"interval": "60m", "range": "60d", "resample": "12h"},
-    "8H": {"interval": "60m", "range": "60d", "resample": "8h"},
-    "6H": {"interval": "60m", "range": "60d", "resample": "6h"},
-    "4H": {"interval": "60m", "range": "60d", "resample": "4h"},
-    "2H": {"interval": "60m", "range": "60d", "resample": "2h"},
-    "1H": {"interval": "60m", "range": "60d", "resample": None},
-}
-
 MBB_LENGTH = 34
 MBB_MULT = 2.0
-RSI_LENGTH = 14
-RSI_RESET_DELTA = 3.0
-RSI_MIN_PRICE_MOVE_PCT = 0.50
 BUFFER_PCT = 0.05
 RESET_PCT = 0.50
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
+STATE_FILE = os.getenv("STATE_FILE", "triggered_state.json")
 
-triggered_state = {}
-last_rsi_alert_price = {}
+YF_MAP = {
+    "1M": {"interval": "1mo", "period": "10y"},
+    "1W": {"interval": "1wk", "period": "5y"},
+    "1D": {"interval": "1d", "period": "2y"},
+    "12H": {"interval": "1h", "period": "60d", "resample": "12h"},
+    "8H": {"interval": "1h", "period": "60d", "resample": "8h"},
+    "6H": {"interval": "1h", "period": "60d", "resample": "6h"},
+    "4H": {"interval": "1h", "period": "60d", "resample": "4h"},
+    "2H": {"interval": "1h", "period": "60d", "resample": "2h"},
+    "1H": {"interval": "1h", "period": "60d"},
+}
 
 
 def log(msg: str):
     print(msg, flush=True)
+
+
+def load_state() -> dict:
+    if not os.path.exists(STATE_FILE):
+        return {}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception as e:
+        log(f"State load error: {e}")
+        return {}
+
+
+def save_state(state: dict):
+    try:
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        log(f"State save error: {e}")
+
+
+triggered_state = load_state()
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -75,7 +97,7 @@ def fetch_spot_price():
     ]
     for url, parser in endpoints:
         try:
-            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            r = requests.get(url, timeout=15)
             r.raise_for_status()
             val = parser(r.json())
             if val and val > 0:
@@ -85,41 +107,31 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_yahoo_api(tf: str):
-    cfg = YF_CHART_CFG.get(tf)
+def fetch_closes_yf(tf: str):
+    cfg = YF_MAP.get(tf)
     if not cfg:
         return None
-    for symbol in ["GC=F", "XAUUSD=X"]:
+    for ticker in ["GC=F", "XAUUSD=X"]:
         try:
-            r = requests.get(
-                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-                params={"interval": cfg["interval"], "range": cfg["range"]},
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=15,
+            df = yf.download(
+                ticker,
+                interval=cfg["interval"],
+                period=cfg["period"],
+                progress=False,
+                auto_adjust=False,
             )
-            r.raise_for_status()
-            data = r.json()
-            result = ((data.get("chart") or {}).get("result") or [None])[0]
-            if not result:
+            if df is None or df.empty:
                 continue
-            ts = result.get("timestamp") or []
-            closes_raw = (((result.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
-            if not ts or not closes_raw:
-                continue
-            df = pd.DataFrame({
-                "dt": pd.to_datetime(ts, unit="s", utc=True),
-                "close": closes_raw,
-            }).dropna(subset=["close"])
-            df = df.set_index("dt").sort_index()
-            if cfg["resample"]:
-                s = df["close"].resample(cfg["resample"]).last().dropna().astype(float)
-            else:
-                s = df["close"].astype(float)
-            min_bars = max(MBB_LENGTH, RSI_LENGTH + 2)
-            if len(s) >= min_bars:
-                return s
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = df.dropna(subset=["Close"])
+            if "resample" in cfg:
+                df = df.resample(cfg["resample"]).agg({"Close": "last"}).dropna(subset=["Close"])
+            closes = df["Close"].astype(float)
+            if len(closes) >= MBB_LENGTH:
+                return closes
         except Exception as e:
-            log(f"Chart error ({tf} / {symbol}): {e}")
+            log(f"YF error ({tf} / {ticker}): {e}")
     return None
 
 
@@ -133,39 +145,14 @@ def build_five_mbb_levels(closes: pd.Series):
     lower = mid - (MBB_MULT * sd)
     upper = mid + (MBB_MULT * sd)
     step = (upper - lower) / 4.0
-    return [
+    levels = [
         ("קו 1 (תחתון)", lower),
         ("קו 2", lower + step),
         ("קו 3 (אמצע)", mid),
         ("קו 4", mid + step),
         ("קו 5 (עליון)", upper),
     ]
-
-
-def compute_rsi_pair(closes: pd.Series, period: int = RSI_LENGTH):
-    delta = closes.diff()
-    gain = delta.clip(lower=0.0)
-    loss = -delta.clip(upper=0.0)
-    avg_gain = gain.rolling(window=period, min_periods=period).mean()
-    avg_loss = loss.rolling(window=period, min_periods=period).mean()
-    rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    rsi_series = 100.0 - (100.0 / (1.0 + rs))
-    rsi_series = rsi_series.dropna()
-    if len(rsi_series) < 2:
-        return None, None
-    curr_val = float(rsi_series.iloc[-1])
-    prev_val = float(rsi_series.iloc[-2])
-    if np.isnan(curr_val) or np.isnan(prev_val):
-        return None, None
-    return prev_val, curr_val
-
-
-def can_trigger_rsi_by_price(state_key: str, spot_price: float) -> bool:
-    prev_price = last_rsi_alert_price.get(state_key)
-    if prev_price is None or prev_price <= 0:
-        return True
-    move_pct = abs(spot_price - prev_price) / prev_price * 100.0
-    return move_pct >= RSI_MIN_PRICE_MOVE_PCT
+    return sorted(levels, key=lambda x: x[1])
 
 
 def check_all_timeframes(spot_price: float | None):
@@ -175,17 +162,15 @@ def check_all_timeframes(spot_price: float | None):
 
     hits = []
     checked_tfs = []
+    state_changed = False
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_yahoo_api(tf)
+        closes = fetch_closes_yf(tf)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
         if not levels:
             continue
-
-        prev_rsi, curr_rsi = compute_rsi_pair(closes, RSI_LENGTH)
-        rsi_text = f" | RSI: <b>{curr_rsi:.1f}</b>" if curr_rsi is not None else ""
 
         checked_tfs.append(tf)
         for label, level_val in levels:
@@ -193,36 +178,18 @@ def check_all_timeframes(spot_price: float | None):
                 continue
             dist_pct = abs(spot_price - level_val) / level_val * 100.0
             key = f"XAUUSD:{tf}:{label}"
-            if dist_pct <= BUFFER_PCT and not triggered_state.get(key, False):
-                triggered_state[key] = True
-                line = f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (מרחק <b>{dist_pct:.3f}%</b>){rsi_text}"
-                hits.append((tf, line))
-            elif dist_pct > RESET_PCT:
-                triggered_state[key] = False
+            currently_triggered = bool(triggered_state.get(key, False))
 
-        if prev_rsi is not None and curr_rsi is not None:
-            cross_events = [
-                ("rsi_up_70", "חצה 70 למעלה", prev_rsi < 70.0 <= curr_rsi, curr_rsi < (70.0 - RSI_RESET_DELTA)),
-                ("rsi_down_70", "חצה 70 למטה", prev_rsi > 70.0 >= curr_rsi, curr_rsi > (70.0 + RSI_RESET_DELTA)),
-                ("rsi_up_30", "חצה 30 למעלה", prev_rsi < 30.0 <= curr_rsi, curr_rsi < (30.0 - RSI_RESET_DELTA)),
-                ("rsi_down_30", "חצה 30 למטה", prev_rsi > 30.0 >= curr_rsi, curr_rsi > (30.0 + RSI_RESET_DELTA)),
-            ]
-            for ev_key, desc, is_cross, is_reset in cross_events:
-                state_key = f"XAUUSD:{tf}:{ev_key}"
-                if (
-                    is_cross
-                    and not triggered_state.get(state_key, False)
-                    and can_trigger_rsi_by_price(state_key, spot_price)
-                ):
-                    triggered_state[state_key] = True
-                    last_rsi_alert_price[state_key] = spot_price
-                    line = (
-                        f"▸ <b>{tf}</b> — RSI({RSI_LENGTH}) {desc}: "
-                        f"<code>{prev_rsi:.1f}</code> → <b>{curr_rsi:.1f}</b>"
-                    )
-                    hits.append((tf, line))
-                elif is_reset:
-                    triggered_state[state_key] = False
+            if dist_pct <= BUFFER_PCT and not currently_triggered:
+                triggered_state[key] = True
+                state_changed = True
+                hits.append((tf, label, level_val, dist_pct))
+            elif dist_pct > RESET_PCT and currently_triggered:
+                triggered_state[key] = False
+                state_changed = True
+
+    if state_changed:
+        save_state(triggered_state)
 
     log(f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | Hits={len(hits)}")
 
@@ -232,34 +199,32 @@ def check_all_timeframes(spot_price: float | None):
     distinct_tfs = sorted({h[0] for h in hits}, key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99)
     is_confluence = len(distinct_tfs) >= 2
     header = (
-        "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2 + RSI 14)</b>"
+        "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2)</b>"
         if is_confluence
-        else "🚨 <b>התראת נקודת מפתח (MBB 34, 2 + RSI 14)</b>"
+        else "🚨 <b>התראת קרבה לנקודת MBB (34, 2)</b>"
     )
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
-        (
-            f"• סף MBB: <b>{BUFFER_PCT:.2f}%</b> | איפוס MBB: <b>{RESET_PCT:.2f}%</b> | "
-            f"שינוי מחיר RSI: <b>{RSI_MIN_PRICE_MOVE_PCT:.2f}%</b>"
-        ),
+        f"• סף התראה: <b>{BUFFER_PCT:.2f}%</b> | איפוס: <b>{RESET_PCT:.2f}%</b>",
     ]
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
     lines.append("")
-    for _, line in hits:
-        lines.append(line)
+    for tf, label, level_val, dist_pct in hits:
+        lines.append(
+            f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (מרחק <b>{dist_pct:.3f}%</b>)"
+        )
     send("\n".join(lines))
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting full XAUUSD MBB + RSI bot across all timeframes...")
+    log("Starting full XAUUSD MBB bot across all timeframes...")
     send(
-        "🟢 <b>XAUUSD MBB + RSI Bot Started</b>\n"
+        "🟢 <b>XAUUSD MBB Bot Started</b>\n"
         f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
-        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} (סף {BUFFER_PCT:.2f}%, איפוס {RESET_PCT:.2f}%) | "
-        f"RSI({RSI_LENGTH}) חציות 70/30 (שינוי מחיר מינימלי {RSI_MIN_PRICE_MOVE_PCT:.2f}%)"
+        f"הגדרות MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} | סף={BUFFER_PCT:.2f}% | איפוס={RESET_PCT:.2f}%"
     )
     while True:
         try:
