@@ -42,6 +42,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"OK")
 
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def log_message(self, *args):
         pass
 
@@ -68,7 +72,12 @@ def send(msg: str):
 def fetch_spot_price():
     endpoints = [
         ("https://api.gold-api.com/price/XAU", lambda d: float(d["price"]) if "price" in d else None),
-        ("https://data-asg.goldprice.org/dbXRates/USD", lambda d: float(d["items"][0]["xauPrice"]) if d.get("items") and "xauPrice" in d["items"][0] else None),
+        (
+            "https://data-asg.goldprice.org/dbXRates/USD",
+            lambda d: float(d["items"][0]["xauPrice"])
+            if d.get("items") and "xauPrice" in d["items"][0]
+            else None,
+        ),
     ]
     for url, parser in endpoints:
         try:
@@ -165,7 +174,10 @@ def check_all_timeframes(spot_price: float | None):
     if not hits:
         return
 
-    distinct_tfs = sorted({h[0] for h in hits}, key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99)
+    distinct_tfs = sorted(
+        {h[0] for h in hits},
+        key=lambda x: TIMEFRAMES.index(x) if x in TIMEFRAMES else 99,
+    )
     is_confluence = len(distinct_tfs) >= 2
     header = (
         "🔥 <b>קונפלואנס רב-טיימפריים (MBB 34, 2)</b>"
@@ -189,7 +201,7 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting full XAUUSD MBB bot across all timeframes...")
+    log("Starting XAUUSD MBB bot across all timeframes...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
         f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
