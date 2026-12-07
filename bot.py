@@ -9,7 +9,7 @@ import numpy as np
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
-TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
+TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H", "30m", "15m"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
@@ -18,12 +18,12 @@ ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# הצגת 5 הרמות לטלגרם לבדיקה מול הגרף
+# מצב בדיקה ויישור רמות לטלגרם
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 SEND_LEVELS_SNAPSHOT = os.getenv("SEND_LEVELS_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
-    tf.strip().upper()
-    for tf in os.getenv("INSPECT_TFS", "8H,4H,1H").split(",")
+    tf.strip()
+    for tf in os.getenv("INSPECT_TFS", "8H,4H,1H,30m,15m").split(",")
     if tf.strip()
 ]
 
@@ -37,6 +37,8 @@ CHART_CONFIG = {
     "4H": {"interval": "1h", "range": "60d", "resample": "4h"},
     "2H": {"interval": "1h", "range": "60d", "resample": "2h"},
     "1H": {"interval": "1h", "range": "60d"},
+    "30m": {"interval": "30m", "range": "30d"},
+    "15m": {"interval": "15m", "range": "15d"},
 }
 
 HEADERS = {
@@ -133,7 +135,7 @@ def fetch_spot_price():
 def fetch_closed_series(tf: str):
     cfg = CHART_CONFIG.get(tf)
     if not cfg:
-        return None
+        return None, None
     try:
         url = (
             f"https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF"
@@ -144,14 +146,14 @@ def fetch_closed_series(tf: str):
         payload = r.json()
         result_list = payload.get("chart", {}).get("result") or []
         if not result_list:
-            return None
+            return None, None
 
         res = result_list[0]
         timestamps = res.get("timestamp") or []
         quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
         raw_closes = quotes.get("close") or []
         if not timestamps or not raw_closes:
-            return None
+            return None, None
 
         df = pd.DataFrame(
             {
@@ -162,7 +164,7 @@ def fetch_closed_series(tf: str):
 
         df = df[df["Close"] > 0]
         if df.empty:
-            return None
+            return None, None
 
         df = df.set_index("dt").sort_index()
         if "resample" in cfg:
@@ -171,13 +173,15 @@ def fetch_closed_series(tf: str):
             series = df["Close"]
 
         if len(series) <= MBB_LENGTH:
-            return None
+            return None, None
+
         closed_series = series.iloc[:-1].astype(float)
         if len(closed_series) >= MBB_LENGTH:
-            return closed_series
+            last_closed_ts = closed_series.index[-1].strftime("%Y-%m-%d %H:%M UTC")
+            return closed_series, last_closed_ts
     except Exception as e:
         log(f"Chart error ({tf}): {e}")
-    return None
+    return None, None
 
 
 def build_five_mbb_levels(closed_closes: pd.Series):
@@ -190,23 +194,23 @@ def build_five_mbb_levels(closed_closes: pd.Series):
     upper = mid + (MBB_MULT * sd)
     step = (upper - lower) / 4.0
     levels = [
-        ("קו 1 (תחתון)", lower),
-        ("קו 2", lower + step),
-        ("קו 3 (אמצע)", mid),
-        ("קו 4", mid + step),
-        ("קו 5 (עליון)", upper),
+        ("תחתון", lower),
+        ("רמה 2", lower + step),
+        ("אמצע (SMA 34)", mid),
+        ("רמה 4", mid + step),
+        ("עליון", upper),
     ]
     return sorted(levels, key=lambda x: x[1])
 
 
-def send_levels_snapshot(spot_price: float, tf_levels_map: dict):
+def send_levels_snapshot(spot_price: float, tf_data_map: dict):
     global last_snapshot_sig
-    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_levels_map]
+    target_tfs = [tf for tf in INSPECT_TFS if tf in tf_data_map]
     if not target_tfs:
         return
 
     sig = tuple(
-        (tf, tuple(round(val, 3) for _, val in tf_levels_map[tf]))
+        (tf, tuple(round(val, 3) for _, val in tf_data_map[tf]["levels"]))
         for tf in target_tfs
     )
     if sig == last_snapshot_sig:
@@ -214,13 +218,18 @@ def send_levels_snapshot(spot_price: float, tf_levels_map: dict):
     last_snapshot_sig = sig
 
     lines = [
-        "📐 <b>5 רמות MBB (34, 2) לבדיקה מול הגרף</b>",
+        "📐 <b>5 רמות MBB (34, 2) וקו 3 (אמצע)</b>",
         f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
-        lines.append(f"<b>נר {tf}</b>")
-        for idx, (label, val) in enumerate(tf_levels_map[tf], start=1):
+        levels = tf_data_map[tf]["levels"]
+        last_ts = tf_data_map[tf]["last_ts"]
+        mid_val = levels[2][1]
+        mid_dist = abs(spot_price - mid_val) / mid_val * 100.0
+        lines.append(f"<b>נר {tf}</b> (נר סגור אחרון: <code>{last_ts}</code>)")
+        lines.append(f"  ★ <b>קו 3 (אמצע):</b> <code>{mid_val:.3f}</code> (סטייה <code>{mid_dist:.3f}%</code>)")
+        for idx, (label, val) in enumerate(levels, start=1):
             dist_pct = abs(spot_price - val) / val * 100.0
             lines.append(f"  קו {idx} ({label}): <code>{val:.3f}</code> ({dist_pct:.3f}%)")
         lines.append("")
@@ -244,27 +253,28 @@ def check_all_timeframes(spot_price: float | None):
 
     hits = []
     checked_tfs = []
-    tf_levels_map = {}
+    tf_data_map = {}
 
     for tf in TIMEFRAMES:
-        closed_closes = fetch_closed_series(tf)
+        closed_closes, last_ts = fetch_closed_series(tf)
         if closed_closes is None or closed_closes.empty:
             continue
         levels = build_five_mbb_levels(closed_closes)
         if not levels:
             continue
 
-        tf_levels_map[tf] = levels
+        tf_data_map[tf] = {"levels": levels, "last_ts": last_ts}
         checked_tfs.append(tf)
 
         if tf in INSPECT_TFS:
+            mid_val = levels[2][1]
             summary = " | ".join(f"L{i}={v:.3f}" for i, (_, v) in enumerate(levels, start=1))
-            log(f"[Cycle {cycle_num}][{tf}] {summary}")
+            log(f"[Cycle {cycle_num}][{tf}][last={last_ts}] L3={mid_val:.3f} || {summary}")
 
         if INSPECT_ONLY_MODE:
             continue
 
-        for label, level_val in levels:
+        for idx, (label, level_val) in enumerate(levels, start=1):
             if level_val is None or not np.isfinite(level_val) or level_val <= 0:
                 continue
             dist_pct = abs(spot_price - level_val) / level_val * 100.0
@@ -272,23 +282,23 @@ def check_all_timeframes(spot_price: float | None):
                 prev_spot_price, spot_price, level_val
             )
 
-            key = f"XAUUSD:{tf}:{label}"
+            key = f"XAUUSD:{tf}:L{idx}"
             currently_triggered = bool(triggered_state.get(key, False))
 
             if is_key_hit and not currently_triggered:
                 triggered_state[key] = True
-                hits.append((tf, label, level_val, dist_pct))
+                hits.append((tf, f"קו {idx} ({label})", level_val, dist_pct))
             elif dist_pct > RESET_PCT and currently_triggered:
                 triggered_state[key] = False
 
     log(
-        f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)} | "
+        f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)}/{len(TIMEFRAMES)} | "
         f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'KEY_ALERTS'} | Hits={len(hits)}"
     )
     prev_spot_price = spot_price
 
     if SEND_LEVELS_SNAPSHOT or INSPECT_ONLY_MODE:
-        send_levels_snapshot(spot_price, tf_levels_map)
+        send_levels_snapshot(spot_price, tf_data_map)
 
     if INSPECT_ONLY_MODE or not hits:
         return
@@ -311,20 +321,21 @@ def check_all_timeframes(spot_price: float | None):
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
     lines.append("")
-    for tf, label, level_val, dist_pct in hits:
+    for tf, level_name, level_val, dist_pct in hits:
         lines.append(
-            f"▸ <b>{tf}</b> — {label}: <code>{level_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)"
+            f"▸ <b>{tf}</b> — {level_name}: <code>{level_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)"
         )
     send("\n".join(lines))
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting clean XAUUSD MBB key-level bot...")
+    log("Starting XAUUSD MBB key-level bot (with 15m & 30m)...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
-        f"מצב: {'בדיקת 5 רמות בלבד' if INSPECT_ONLY_MODE else 'התראות נקודת מפתח + 5 רמות'}\n"
-        f"טיימפריימים לבדיקה: {', '.join(INSPECT_TFS)} | סף: {ON_POINT_PCT:.2f}%"
+        f"טיימפריימים: <b>{', '.join(TIMEFRAMES)}</b>\n"
+        f"מצב: {'בדיקת רמות בלבד' if INSPECT_ONLY_MODE else 'התראות נקודת מפתח + רמות'}\n"
+        f"בדיקה: {', '.join(INSPECT_TFS)} | סף: {ON_POINT_PCT:.2f}%"
     )
     while True:
         try:
