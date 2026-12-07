@@ -12,8 +12,8 @@ CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
-BUFFER_PCT = 0.15
-RESET_PCT = 0.50
+BUFFER_PCT = float(os.getenv("BUFFER_PCT", "0.15"))
+RESET_PCT = float(os.getenv("RESET_PCT", "0.50"))
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
 CHART_CONFIG = {
@@ -94,65 +94,63 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_tf(tf: str, spot_price: float | None):
+def fetch_closed_series(tf: str):
     cfg = CHART_CONFIG.get(tf)
     if not cfg:
         return None
 
-    for symbol in ["XAUUSD=X", "GC=F"]:
-        try:
-            encoded_sym = requests.utils.quote(symbol, safe="")
-            url = (
-                f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}"
-                f"?interval={cfg['interval']}&range={cfg['range']}"
-            )
-            r = requests.get(url, headers=HEADERS, timeout=12)
-            r.raise_for_status()
-            payload = r.json()
-            result_list = payload.get("chart", {}).get("result") or []
-            if not result_list:
-                continue
+    try:
+        url = (
+            f"https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF"
+            f"?interval={cfg['interval']}&range={cfg['range']}"
+        )
+        r = requests.get(url, headers=HEADERS, timeout=12)
+        r.raise_for_status()
+        payload = r.json()
+        result_list = payload.get("chart", {}).get("result") or []
+        if not result_list:
+            return None
 
-            res = result_list[0]
-            timestamps = res.get("timestamp") or []
-            quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
-            raw_closes = quotes.get("close") or []
+        res = result_list[0]
+        timestamps = res.get("timestamp") or []
+        quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
+        raw_closes = quotes.get("close") or []
 
-            if not timestamps or not raw_closes:
-                continue
+        if not timestamps or not raw_closes:
+            return None
 
-            df = pd.DataFrame(
-                {
-                    "dt": pd.to_datetime(timestamps, unit="s", utc=True),
-                    "Close": raw_closes,
-                }
-            ).dropna(subset=["Close"])
+        df = pd.DataFrame(
+            {
+                "dt": pd.to_datetime(timestamps, unit="s", utc=True),
+                "Close": raw_closes,
+            }
+        ).dropna(subset=["Close"])
 
-            df["Close"] = df["Close"].astype(float)
-            df = df[df["Close"] > 0]
-            if df.empty:
-                continue
+        df["Close"] = df["Close"].astype(float)
+        df = df[df["Close"] > 0]
+        if df.empty:
+            return None
 
-            df = df.set_index("dt")
-            if "resample" in cfg:
-                series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
-            else:
-                series = df["Close"]
+        df = df.set_index("dt")
+        if "resample" in cfg:
+            series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
+        else:
+            series = df["Close"]
 
-            closes = series.astype(float)
-            if len(closes) >= MBB_LENGTH:
-                return closes
-        except Exception as e:
-            log(f"Chart error ({tf} / {symbol}): {e}")
+        # תמיד 34 הנרות הסגורים האחרונים לחישוב הרמות (ללא הנר הפתוח הנוכחי)
+        closed_series = series.iloc[:-1].astype(float)
+        if len(closed_series) >= MBB_LENGTH:
+            return closed_series
+    except Exception as e:
+        log(f"Chart error ({tf}): {e}")
 
     return None
 
 
-def build_five_mbb_levels(closes: pd.Series):
-    mbb_series = closes.rolling(window=MBB_LENGTH, min_periods=MBB_LENGTH).mean()
-    std_series = closes.rolling(window=MBB_LENGTH, min_periods=MBB_LENGTH).std()
-    mid = float(mbb_series.iloc[-1])
-    sd = float(std_series.iloc[-1])
+def build_five_mbb_levels(closed_closes: pd.Series):
+    last_34 = closed_closes.iloc[-MBB_LENGTH:]
+    mid = float(last_34.mean())
+    sd = float(last_34.std(ddof=1))
     if np.isnan(mid) or np.isnan(sd) or mid <= 0:
         return None
     lower = mid - (MBB_MULT * sd)
@@ -177,16 +175,15 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_tf(tf, spot_price)
-        if closes is None or closes.empty:
+        closed_closes = fetch_closed_series(tf)
+        if closed_closes is None or closed_closes.empty:
             continue
-        levels = build_five_mbb_levels(closes)
+        levels = build_five_mbb_levels(closed_closes)
         if not levels:
             continue
 
-        if tf == "4H":
-            formatted_lvls = " | ".join(f"{lbl}={val:.3f}" for lbl, val in levels)
-            log(f"4H levels: {formatted_lvls}")
+        levels_summary = " | ".join(f"{name}={val:.3f}" for name, val in levels)
+        log(f"[{tf}] 5 levels: {levels_summary}")
 
         checked_tfs.append(tf)
         for label, level_val in levels:
