@@ -13,6 +13,10 @@ TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H", "30m", "15m
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
+# התאמת רמות לקו 3 שבגרף (למשל -0.63 או -23.5)
+LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
+LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
+
 # נקודת מפתח: 0.01% מהרמה או חציית הרמה עצמה
 ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
@@ -21,6 +25,7 @@ CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 # מצב בדיקה ויישור רמות לטלגרם
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 SEND_LEVELS_SNAPSHOT = os.getenv("SEND_LEVELS_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
+L3_ONLY_SNAPSHOT = os.getenv("L3_ONLY_SNAPSHOT", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
     tf.strip()
     for tf in os.getenv("INSPECT_TFS", "8H,4H,1H,30m,15m").split(",")
@@ -184,6 +189,11 @@ def fetch_closed_series(tf: str):
     return None, None
 
 
+def apply_alignment(val: float) -> float:
+    adjusted = val * (1.0 + LEVEL_OFFSET_PCT / 100.0) + LEVEL_OFFSET_ABS
+    return float(adjusted)
+
+
 def build_five_mbb_levels(closed_closes: pd.Series):
     last_34 = closed_closes.iloc[-MBB_LENGTH:]
     mid = float(last_34.mean())
@@ -193,14 +203,15 @@ def build_five_mbb_levels(closed_closes: pd.Series):
     lower = mid - (MBB_MULT * sd)
     upper = mid + (MBB_MULT * sd)
     step = (upper - lower) / 4.0
-    levels = [
+    raw_levels = [
         ("תחתון", lower),
         ("רמה 2", lower + step),
         ("אמצע (SMA 34)", mid),
         ("רמה 4", mid + step),
         ("עליון", upper),
     ]
-    return sorted(levels, key=lambda x: x[1])
+    adjusted_levels = [(label, apply_alignment(val)) for label, val in raw_levels]
+    return sorted(adjusted_levels, key=lambda x: x[1])
 
 
 def send_levels_snapshot(spot_price: float, tf_data_map: dict):
@@ -218,8 +229,9 @@ def send_levels_snapshot(spot_price: float, tf_data_map: dict):
     last_snapshot_sig = sig
 
     lines = [
-        "📐 <b>5 רמות MBB (34, 2) וקו 3 (אמצע)</b>",
+        "📐 <b>בדיקת קו 3 (אמצע) ורמות MBB (34, 2)</b>",
         f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
+        f"• התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code>",
         "",
     ]
     for tf in target_tfs:
@@ -228,10 +240,13 @@ def send_levels_snapshot(spot_price: float, tf_data_map: dict):
         mid_val = levels[2][1]
         mid_dist = abs(spot_price - mid_val) / mid_val * 100.0
         lines.append(f"<b>נר {tf}</b> (נר סגור אחרון: <code>{last_ts}</code>)")
-        lines.append(f"  ★ <b>קו 3 (אמצע):</b> <code>{mid_val:.3f}</code> (סטייה <code>{mid_dist:.3f}%</code>)")
-        for idx, (label, val) in enumerate(levels, start=1):
-            dist_pct = abs(spot_price - val) / val * 100.0
-            lines.append(f"  קו {idx} ({label}): <code>{val:.3f}</code> ({dist_pct:.3f}%)")
+        lines.append(f"  ★ <b>קו 3 (אמצע):</b> <code>{mid_val:.3f}</code> (מרחק <code>{mid_dist:.3f}%</code>)")
+        if not L3_ONLY_SNAPSHOT:
+            for idx, (label, val) in enumerate(levels, start=1):
+                if idx == 3:
+                    continue
+                dist_pct = abs(spot_price - val) / val * 100.0
+                lines.append(f"  קו {idx} ({label}): <code>{val:.3f}</code> ({dist_pct:.3f}%)")
         lines.append("")
 
     send("\n".join(lines).strip())
@@ -330,12 +345,11 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD MBB key-level bot (with 15m & 30m)...")
+    log("Starting XAUUSD MBB key-level bot...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
         f"טיימפריימים: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"מצב: {'בדיקת רמות בלבד' if INSPECT_ONLY_MODE else 'התראות נקודת מפתח + רמות'}\n"
-        f"בדיקה: {', '.join(INSPECT_TFS)} | סף: {ON_POINT_PCT:.2f}%"
+        f"התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code>"
     )
     while True:
         try:
