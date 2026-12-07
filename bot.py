@@ -13,17 +13,21 @@ TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# מצב בדיקה: שולח רק את 5 הרמות לטלגרם כדי להשוות מול הגרף לפני הפעלת התראות
-INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "true").strip().lower() in ("1", "true", "yes", "on")
+# דיוק נקודה וחצייה (0.01% כברירת מחדל)
+ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
+RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
+CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
+
+# מצב בדיקה:
+# INSPECT_ONLY_MODE=true  -> שולח רק את 5 הרמות לטלגרם ללא התראות פגיעה/חצייה
+# INSPECT_ONLY_MODE=false -> שולח התראות בנקודה/חצייה (ואם SEND_LEVELS_SNAPSHOT=true שולח גם מפת 5 רמות)
+INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
+SEND_LEVELS_SNAPSHOT = os.getenv("SEND_LEVELS_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
-    tf.strip()
+    tf.strip().upper()
     for tf in os.getenv("INSPECT_TFS", "8H,4H,1H").split(",")
     if tf.strip()
 ]
-
-ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
-RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
 CHART_CONFIG = {
     "1M": {"interval": "1mo", "range": "10y"},
@@ -53,6 +57,7 @@ def log(msg: str):
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"OK")
 
@@ -66,21 +71,49 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_web():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    log(f"HTTP health server listening on port {port}")
-    server.serve_forever()
+    try:
+        server = HTTPServer(("0.0.0.0", port), HealthHandler)
+        log(f"HTTP health server listening on port {port}")
+        server.serve_forever()
+    except Exception as e:
+        log(f"HTTP server error: {e}")
 
 
-def send(msg: str):
+def send_telegram_chunk(text: str):
+    if not TOKEN or not CHAT_ID:
+        log("Missing BOT_TOKEN or CHAT_ID")
+        return
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"},
+            json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
             timeout=15,
         )
         log(f"TG status: {r.status_code}")
     except Exception as e:
         log(f"TG error: {e}")
+
+
+def send(msg: str):
+    if not msg:
+        return
+    if len(msg) <= 3900:
+        send_telegram_chunk(msg)
+        return
+
+    chunk = []
+    current_len = 0
+    for line in msg.splitlines():
+        line_len = len(line) + 1
+        if current_len + line_len > 3800 and chunk:
+            send_telegram_chunk("\n".join(chunk))
+            chunk = [line]
+            current_len = len(line)
+        else:
+            chunk.append(line)
+            current_len += line_len
+    if chunk:
+        send_telegram_chunk("\n".join(chunk))
 
 
 def fetch_spot_price():
@@ -98,8 +131,8 @@ def fetch_spot_price():
             r = requests.get(url, headers=HEADERS, timeout=12)
             r.raise_for_status()
             val = parser(r.json())
-            if val and val > 0:
-                return val
+            if val is not None and np.isfinite(val) and val > 0:
+                return float(val)
         except Exception as e:
             log(f"Spot error ({url}): {e}")
     return None
@@ -133,21 +166,23 @@ def fetch_closed_series(tf: str):
         df = pd.DataFrame(
             {
                 "dt": pd.to_datetime(timestamps, unit="s", utc=True),
-                "Close": raw_closes,
+                "Close": pd.to_numeric(raw_closes, errors="coerce"),
             }
         ).dropna(subset=["Close"])
 
-        df["Close"] = df["Close"].astype(float)
         df = df[df["Close"] > 0]
         if df.empty:
             return None
 
-        df = df.set_index("dt")
+        df = df.set_index("dt").sort_index()
         if "resample" in cfg:
             series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
         else:
             series = df["Close"]
 
+        # 34 נרות סגורים אחורה לחישוב 5 הרמות (ללא הנר הפתוח הנוכחי)
+        if len(series) <= MBB_LENGTH:
+            return None
         closed_series = series.iloc[:-1].astype(float)
         if len(closed_series) >= MBB_LENGTH:
             return closed_series
@@ -161,7 +196,7 @@ def build_five_mbb_levels(closed_closes: pd.Series):
     last_34 = closed_closes.iloc[-MBB_LENGTH:]
     mid = float(last_34.mean())
     sd = float(last_34.std(ddof=1))
-    if np.isnan(mid) or np.isnan(sd) or mid <= 0:
+    if not np.isfinite(mid) or not np.isfinite(sd) or mid <= 0:
         return None
     lower = mid - (MBB_MULT * sd)
     upper = mid + (MBB_MULT * sd)
@@ -176,7 +211,7 @@ def build_five_mbb_levels(closed_closes: pd.Series):
     return sorted(levels, key=lambda x: x[1])
 
 
-def send_levels_for_inspection(spot_price: float, tf_levels_map: dict):
+def send_levels_snapshot(spot_price: float, tf_levels_map: dict):
     global last_snapshot_sig
     target_tfs = [tf for tf in INSPECT_TFS if tf in tf_levels_map]
     if not target_tfs:
@@ -187,18 +222,20 @@ def send_levels_for_inspection(spot_price: float, tf_levels_map: dict):
         for tf in target_tfs
     )
     if sig == last_snapshot_sig:
+        log("Levels snapshot unchanged — skipping duplicate message")
         return
     last_snapshot_sig = sig
 
     lines = [
-        "📐 <b>בדיקת 5 מיקומי MBB (34, 2) לפני התראות</b>",
-        f"• מחיר נוכחי: <code>{spot_price:.3f}</code> (חישוב על 34 נרות סגורים)",
+        "📐 <b>5 רמות MBB (34, 2) לפי נרות סגורים</b>",
+        f"• נכס: <b>XAUUSD</b> | מחיר חי (נר נוכחי): <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
         lines.append(f"<b>נר {tf}</b>")
         for idx, (label, val) in enumerate(tf_levels_map[tf], start=1):
-            lines.append(f"  קו {idx} — {label}: <code>{val:.3f}</code>")
+            dist_pct = abs(spot_price - val) / val * 100.0
+            lines.append(f"  קו {idx} ({label}): <code>{val:.3f}</code> ({dist_pct:.3f}%)")
         lines.append("")
 
     send("\n".join(lines).strip())
@@ -212,8 +249,8 @@ def crossed_level(prev_price: float | None, curr_price: float, level_val: float)
 
 def check_all_timeframes(spot_price: float | None):
     global prev_spot_price
-    if not spot_price or spot_price <= 0:
-        log("No spot price in cycle")
+    if spot_price is None or not np.isfinite(spot_price) or spot_price <= 0:
+        log("No valid spot price in cycle")
         return
 
     hits = []
@@ -233,16 +270,18 @@ def check_all_timeframes(spot_price: float | None):
 
         if tf in INSPECT_TFS:
             summary = " | ".join(f"L{i}={v:.3f}" for i, (_, v) in enumerate(levels, start=1))
-            log(f"[Inspect {tf}] {summary}")
+            log(f"[{tf}] {summary}")
 
         if INSPECT_ONLY_MODE:
             continue
 
         for label, level_val in levels:
-            if level_val is None or level_val <= 0:
+            if level_val is None or not np.isfinite(level_val) or level_val <= 0:
                 continue
             dist_pct = abs(spot_price - level_val) / level_val * 100.0
-            is_on_point = dist_pct <= ON_POINT_PCT or crossed_level(prev_spot_price, spot_price, level_val)
+            is_on_point = dist_pct <= ON_POINT_PCT or crossed_level(
+                prev_spot_price, spot_price, level_val
+            )
 
             key = f"XAUUSD:{tf}:{label}"
             currently_triggered = bool(triggered_state.get(key, False))
@@ -253,14 +292,16 @@ def check_all_timeframes(spot_price: float | None):
             elif dist_pct > RESET_PCT and currently_triggered:
                 triggered_state[key] = False
 
-    log(f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | Mode={'INSPECT' if INSPECT_ONLY_MODE else 'ALERTS'} | Hits={len(hits)}")
+    log(
+        f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | "
+        f"Mode={'INSPECT_ONLY' if INSPECT_ONLY_MODE else 'ALERTS'} | Hits={len(hits)}"
+    )
     prev_spot_price = spot_price
 
-    if INSPECT_ONLY_MODE:
-        send_levels_for_inspection(spot_price, tf_levels_map)
-        return
+    if SEND_LEVELS_SNAPSHOT or INSPECT_ONLY_MODE:
+        send_levels_snapshot(spot_price, tf_levels_map)
 
-    if not hits:
+    if INSPECT_ONLY_MODE or not hits:
         return
 
     distinct_tfs = sorted(
@@ -293,8 +334,8 @@ def main():
     log("Starting XAUUSD MBB bot...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
-        f"מצב: {'בדיקת 5 רמות בלבד (ללא התראות)' if INSPECT_ONLY_MODE else 'התראות פעילות'}\n"
-        f"נרות לבדיקה: {', '.join(INSPECT_TFS)} | MBB: {MBB_LENGTH}, {MBB_MULT}"
+        f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
+        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} | סף נקודה={ON_POINT_PCT:.2f}% | איפוס={RESET_PCT:.2f}%"
     )
     while True:
         try:
