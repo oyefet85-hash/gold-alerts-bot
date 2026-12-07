@@ -10,16 +10,16 @@ TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
-BN_INTERVAL = {
-    "1M": "1M",
-    "1W": "1w",
-    "1D": "1d",
-    "12H": "12h",
-    "8H": "8h",
-    "6H": "6h",
-    "4H": "4h",
-    "2H": "2h",
-    "1H": "1h",
+YF_CHART_CFG = {
+    "1M": {"interval": "1mo", "range": "10y", "resample": None},
+    "1W": {"interval": "1wk", "range": "5y", "resample": None},
+    "1D": {"interval": "1d", "range": "2y", "resample": None},
+    "12H": {"interval": "60m", "range": "60d", "resample": "12h"},
+    "8H": {"interval": "60m", "range": "60d", "resample": "8h"},
+    "6H": {"interval": "60m", "range": "60d", "resample": "6h"},
+    "4H": {"interval": "60m", "range": "60d", "resample": "4h"},
+    "2H": {"interval": "60m", "range": "60d", "resample": "2h"},
+    "1H": {"interval": "60m", "range": "60d", "resample": None},
 }
 
 MBB_LENGTH = 34
@@ -68,11 +68,10 @@ def fetch_spot_price():
     endpoints = [
         ("https://api.gold-api.com/price/XAU", lambda d: float(d["price"]) if "price" in d else None),
         ("https://data-asg.goldprice.org/dbXRates/USD", lambda d: float(d["items"][0]["xauPrice"]) if d.get("items") and "xauPrice" in d["items"][0] else None),
-        ("https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT", lambda d: float(d["price"]) if "price" in d else None),
     ]
     for url, parser in endpoints:
         try:
-            r = requests.get(url, timeout=15)
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             r.raise_for_status()
             val = parser(r.json())
             if val and val > 0:
@@ -82,26 +81,40 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_binance(tf: str):
-    interval = BN_INTERVAL.get(tf)
-    if not interval:
+def fetch_closes_yahoo_api(tf: str):
+    cfg = YF_CHART_CFG.get(tf)
+    if not cfg:
         return None
-    for base_url in ["https://api.binance.com", "https://data-api.binance.vision"]:
+    for symbol in ["GC=F", "XAUUSD=X"]:
         try:
             r = requests.get(
-                f"{base_url}/api/v3/klines",
-                params={"symbol": "PAXGUSDT", "interval": interval, "limit": 120},
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+                params={"interval": cfg["interval"], "range": cfg["range"]},
+                headers={"User-Agent": "Mozilla/5.0"},
                 timeout=15,
             )
             r.raise_for_status()
-            rows = r.json()
-            if not rows:
+            data = r.json()
+            result = ((data.get("chart") or {}).get("result") or [None])[0]
+            if not result:
                 continue
-            closes = pd.Series([float(row[4]) for row in rows], dtype=float)
-            if len(closes) >= MBB_LENGTH:
-                return closes
+            ts = result.get("timestamp") or []
+            closes_raw = (((result.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+            if not ts or not closes_raw:
+                continue
+            df = pd.DataFrame({
+                "dt": pd.to_datetime(ts, unit="s", utc=True),
+                "close": closes_raw,
+            }).dropna(subset=["close"])
+            df = df.set_index("dt").sort_index()
+            if cfg["resample"]:
+                s = df["close"].resample(cfg["resample"]).last().dropna().astype(float)
+            else:
+                s = df["close"].astype(float)
+            if len(s) >= MBB_LENGTH:
+                return s
         except Exception as e:
-            log(f"Klines error ({tf} / {base_url}): {e}")
+            log(f"Chart error ({tf} / {symbol}): {e}")
     return None
 
 
@@ -133,7 +146,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_binance(tf)
+        closes = fetch_closes_yahoo_api(tf)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
