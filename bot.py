@@ -13,14 +13,12 @@ TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# דיוק נקודה וחצייה (0.01% כברירת מחדל)
+# נקודת מפתח: 0.01% מהרמה או חציית הרמה עצמה
 ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# מצב בדיקה:
-# INSPECT_ONLY_MODE=true  -> שולח רק את 5 הרמות לטלגרם ללא התראות פגיעה/חצייה
-# INSPECT_ONLY_MODE=false -> שולח התראות בנקודה/חצייה (ואם SEND_LEVELS_SNAPSHOT=true שולח גם מפת 5 רמות)
+# הצגת 5 הרמות לטלגרם לבדיקה מול הגרף
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 SEND_LEVELS_SNAPSHOT = os.getenv("SEND_LEVELS_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
@@ -48,6 +46,7 @@ HEADERS = {
 triggered_state = {}
 prev_spot_price = None
 last_snapshot_sig = None
+cycle_num = 0
 
 
 def log(msg: str):
@@ -71,18 +70,12 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_web():
     port = int(os.environ.get("PORT", 10000))
-    try:
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
-        log(f"HTTP health server listening on port {port}")
-        server.serve_forever()
-    except Exception as e:
-        log(f"HTTP server error: {e}")
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    log(f"HTTP server listening on port {port}")
+    server.serve_forever()
 
 
-def send_telegram_chunk(text: str):
-    if not TOKEN or not CHAT_ID:
-        log("Missing BOT_TOKEN or CHAT_ID")
-        return
+def send_chunk(text: str):
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
@@ -98,22 +91,21 @@ def send(msg: str):
     if not msg:
         return
     if len(msg) <= 3900:
-        send_telegram_chunk(msg)
+        send_chunk(msg)
         return
 
     chunk = []
-    current_len = 0
+    cur_len = 0
     for line in msg.splitlines():
-        line_len = len(line) + 1
-        if current_len + line_len > 3800 and chunk:
-            send_telegram_chunk("\n".join(chunk))
+        if cur_len + len(line) + 1 > 3800 and chunk:
+            send_chunk("\n".join(chunk))
             chunk = [line]
-            current_len = len(line)
+            cur_len = len(line)
         else:
             chunk.append(line)
-            current_len += line_len
+            cur_len += len(line) + 1
     if chunk:
-        send_telegram_chunk("\n".join(chunk))
+        send_chunk("\n".join(chunk))
 
 
 def fetch_spot_price():
@@ -142,7 +134,6 @@ def fetch_closed_series(tf: str):
     cfg = CHART_CONFIG.get(tf)
     if not cfg:
         return None
-
     try:
         url = (
             f"https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF"
@@ -159,7 +150,6 @@ def fetch_closed_series(tf: str):
         timestamps = res.get("timestamp") or []
         quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
         raw_closes = quotes.get("close") or []
-
         if not timestamps or not raw_closes:
             return None
 
@@ -180,7 +170,6 @@ def fetch_closed_series(tf: str):
         else:
             series = df["Close"]
 
-        # 34 נרות סגורים אחורה לחישוב 5 הרמות (ללא הנר הפתוח הנוכחי)
         if len(series) <= MBB_LENGTH:
             return None
         closed_series = series.iloc[:-1].astype(float)
@@ -188,7 +177,6 @@ def fetch_closed_series(tf: str):
             return closed_series
     except Exception as e:
         log(f"Chart error ({tf}): {e}")
-
     return None
 
 
@@ -222,13 +210,12 @@ def send_levels_snapshot(spot_price: float, tf_levels_map: dict):
         for tf in target_tfs
     )
     if sig == last_snapshot_sig:
-        log("Levels snapshot unchanged — skipping duplicate message")
         return
     last_snapshot_sig = sig
 
     lines = [
-        "📐 <b>5 רמות MBB (34, 2) לפי נרות סגורים</b>",
-        f"• נכס: <b>XAUUSD</b> | מחיר חי (נר נוכחי): <code>{spot_price:.3f}</code>",
+        "📐 <b>5 רמות MBB (34, 2) לבדיקה מול הגרף</b>",
+        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
@@ -248,9 +235,11 @@ def crossed_level(prev_price: float | None, curr_price: float, level_val: float)
 
 
 def check_all_timeframes(spot_price: float | None):
-    global prev_spot_price
+    global prev_spot_price, cycle_num
+    cycle_num += 1
+
     if spot_price is None or not np.isfinite(spot_price) or spot_price <= 0:
-        log("No valid spot price in cycle")
+        log(f"[Cycle {cycle_num}] No valid spot price")
         return
 
     hits = []
@@ -270,7 +259,7 @@ def check_all_timeframes(spot_price: float | None):
 
         if tf in INSPECT_TFS:
             summary = " | ".join(f"L{i}={v:.3f}" for i, (_, v) in enumerate(levels, start=1))
-            log(f"[{tf}] {summary}")
+            log(f"[Cycle {cycle_num}][{tf}] {summary}")
 
         if INSPECT_ONLY_MODE:
             continue
@@ -279,22 +268,22 @@ def check_all_timeframes(spot_price: float | None):
             if level_val is None or not np.isfinite(level_val) or level_val <= 0:
                 continue
             dist_pct = abs(spot_price - level_val) / level_val * 100.0
-            is_on_point = dist_pct <= ON_POINT_PCT or crossed_level(
+            is_key_hit = dist_pct <= ON_POINT_PCT or crossed_level(
                 prev_spot_price, spot_price, level_val
             )
 
             key = f"XAUUSD:{tf}:{label}"
             currently_triggered = bool(triggered_state.get(key, False))
 
-            if is_on_point and not currently_triggered:
+            if is_key_hit and not currently_triggered:
                 triggered_state[key] = True
                 hits.append((tf, label, level_val, dist_pct))
             elif dist_pct > RESET_PCT and currently_triggered:
                 triggered_state[key] = False
 
     log(
-        f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | "
-        f"Mode={'INSPECT_ONLY' if INSPECT_ONLY_MODE else 'ALERTS'} | Hits={len(hits)}"
+        f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)} | "
+        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'KEY_ALERTS'} | Hits={len(hits)}"
     )
     prev_spot_price = spot_price
 
@@ -310,14 +299,14 @@ def check_all_timeframes(spot_price: float | None):
     )
     is_confluence = len(distinct_tfs) >= 2
     header = (
-        "🔥 <b>קונפלואנס בנקודת MBB (34, 2)</b>"
+        "🔥 <b>קונפלואנס בנקודת מפתח MBB (34, 2)</b>"
         if is_confluence
-        else "🎯 <b>פגיעה / חצייה בנקודת MBB (34, 2)</b>"
+        else "🎯 <b>התראת נקודת מפתח MBB (34, 2)</b>"
     )
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
-        f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חציית רמה | איפוס: <b>{RESET_PCT:.2f}%</b>",
+        f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
     ]
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
@@ -331,11 +320,11 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD MBB bot...")
+    log("Starting clean XAUUSD MBB key-level bot...")
     send(
         "🟢 <b>XAUUSD MBB Bot Started</b>\n"
-        f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
-        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} | סף נקודה={ON_POINT_PCT:.2f}% | איפוס={RESET_PCT:.2f}%"
+        f"מצב: {'בדיקת 5 רמות בלבד' if INSPECT_ONLY_MODE else 'התראות נקודת מפתח + 5 רמות'}\n"
+        f"טיימפריימים לבדיקה: {', '.join(INSPECT_TFS)} | סף: {ON_POINT_PCT:.2f}%"
     )
     while True:
         try:
