@@ -10,7 +10,6 @@ import numpy as np
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
-# כל הטיימפריימים כולל חודש (1M), שבוע (1W), יום (1D) והנרות התוך-יומיים
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H", "30m", "15m"]
 MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
@@ -28,7 +27,7 @@ DEFAULT_TF_OFFSET_ABS = {
     "2H": -20.68,
     "1H": -23.24,
     "30m": -24.11,
-    "15m": -53.04,
+    "15m": -28.00,
 }
 
 DEFAULT_TF_OFFSET_PCT = {tf: 0.0 for tf in TIMEFRAMES}
@@ -52,7 +51,8 @@ ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.02"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# ברירת מחדל: התראות נקודות מפתח (כל 5 הרמות). לדיווח מפה מלא בכל מחזור ניתן להגדיר SEND_SNAPSHOT=true
+# הודעה ראשונית לכל נר עם כל 5 הרמות (נשלח פעם אחת בעלייה אם מופעל)
+SEND_INITIAL_PER_TF = os.getenv("SEND_INITIAL_PER_TF", "true").strip().lower() in ("1", "true", "yes", "on")
 SEND_SNAPSHOT = os.getenv("SEND_SNAPSHOT", os.getenv("SEND_L3_SNAPSHOT", "false")).strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
@@ -83,6 +83,7 @@ triggered_state = {}
 prev_spot_price = None
 last_snapshot_sig = None
 logged_cal_dates = set()
+initial_report_sent = False
 cycle_num = 0
 
 
@@ -331,6 +332,34 @@ def format_all_five_lines_block(spot_price: float, lines_list: list[tuple[str, f
     return "\n".join(rows)
 
 
+def send_initial_per_timeframe(spot_price: float, tf_lines_map: dict):
+    global initial_report_sent
+    if initial_report_sent or not SEND_INITIAL_PER_TF:
+        return
+    initial_report_sent = True
+
+    for tf in TIMEFRAMES:
+        info = tf_lines_map.get(tf)
+        if not info:
+            continue
+        tag = " [נר גדול 👑]" if tf in MAJOR_TFS else ""
+        off_pts = TF_OFFSET_ABS.get(tf, 0.0)
+        lines_txt = []
+        for lbl, val in info["lines"]:
+            dist_pct = abs(spot_price - val) / val * 100.0
+            rel = "מעל" if spot_price > val else ("מתחת" if spot_price < val else "על")
+            lines_txt.append(f"• {lbl}: <code>{val:.3f}</code> ({rel}, מרחק <code>{dist_pct:.3f}%</code>)")
+
+        msg = (
+            f"📋 <b>בדיקה ראשונית — {tf}{tag} (כל 5 הרמות)</b>\n"
+            f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>\n"
+            f"• הפרש קבוע לנר: <code>{off_pts:+.2f}</code>\n"
+            f"{chr(10).join(lines_txt)}"
+        )
+        send(msg)
+        time.sleep(0.35)
+
+
 def send_snapshot(spot_price: float, tf_lines_map: dict):
     global last_snapshot_sig
     target_tfs = [tf for tf in INSPECT_TFS if tf in tf_lines_map]
@@ -430,13 +459,15 @@ def check_all_timeframes(spot_price: float | None):
     )
     prev_spot_price = spot_price
 
+    if SEND_INITIAL_PER_TF and not initial_report_sent:
+        send_initial_per_timeframe(spot_price, tf_lines_map)
+
     if SEND_SNAPSHOT or INSPECT_ONLY_MODE:
         send_snapshot(spot_price, tf_lines_map)
 
     if INSPECT_ONLY_MODE or not hits:
         return
 
-    # התראה ראשונית: מוציא הודעה מפורטת לכל פגיעה/חצייה כולל כל 5 הרמות של אותו נר לבדיקה בגרף
     for tf, line_label, line_val, dist_pct, is_major, did_cross, ref_high, ref_low, lines_list in hits:
         badge = " [נר גדול 👑]" if is_major else ""
         stage_txt = "חצייה פעילה" if did_cross else "קרבה לנקודת מפתח"
@@ -462,7 +493,7 @@ def main():
     send(
         "🟢 <b>XAUUSD 5-Lines Alert Bot Started</b>\n"
         f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"התראה ראשונית מציגה את <b>כל 5 הרמות</b> בכל פגיעה/חצייה | סף: <b>{ON_POINT_PCT:.2f}%</b>"
+        f"הודעה ראשונית לכל נר עם <b>כל 5 הרמות</b> מופעלת | סף התראה: <b>{ON_POINT_PCT:.2f}%</b>"
     )
     while True:
         try:
