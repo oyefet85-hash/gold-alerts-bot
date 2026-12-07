@@ -8,6 +8,7 @@ import numpy as np
 
 TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
+TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
@@ -16,8 +17,19 @@ BUFFER_PCT = 0.15
 RESET_PCT = 0.50
 CHECK_INTERVAL = 120
 
+TD_INTERVAL_MAP = {
+    "1M": "1month",
+    "1W": "1week",
+    "1D": "1day",
+    "12H": "12h",
+    "8H": "8h",
+    "6H": "6h",
+    "4H": "4h",
+    "2H": "2h",
+    "1H": "1h",
+}
+
 triggered_state = {}
-spot_history = []
 
 
 def log(msg: str):
@@ -79,34 +91,36 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_xau(tf: str, spot_price: float | None):
-    if spot_price and spot_price > 0:
-        if not spot_history or abs(spot_history[-1] - spot_price) > 0:
-            spot_history.append(float(spot_price))
-            if len(spot_history) > 400:
-                del spot_history[0]
+def fetch_real_candles(tf: str, spot_price: float | None):
+    interval = TD_INTERVAL_MAP.get(tf)
+    if not interval:
+        return None
 
-    try:
-        r = requests.get(
-            "https://api.frankfurter.app/timeseries?from=XAU&to=USD&amount=1",
-            timeout=10,
-        )
-        r.raise_for_status()
-        rates = r.json().get("rates", {})
-        vals = [
-            float(v["USD"])
-            for _, v in sorted(rates.items())
-            if isinstance(v, dict) and "USD" in v and float(v["USD"]) > 0
-        ]
-        if spot_price and spot_price > 0:
-            vals.append(float(spot_price))
-        if len(vals) >= MBB_LENGTH:
-            return pd.Series(vals, dtype=float)
-    except Exception as e:
-        log(f"History error ({tf}): {e}")
+    # אם הוגדר מפתח TwelveData בסביבה של Render, נמשוך נרות אמיתיים לטיימפריים
+    if TWELVEDATA_API_KEY:
+        try:
+            url = (
+                "https://api.twelvedata.com/time_series"
+                f"?symbol=XAU/USD&interval={interval}&outputsize=120&apikey={TWELVEDATA_API_KEY}"
+            )
+            r = requests.get(url, timeout=12)
+            r.raise_for_status()
+            data = r.json()
+            values = data.get("values")
+            if isinstance(values, list) and len(values) >= MBB_LENGTH:
+                closes = [
+                    float(item["close"])
+                    for item in reversed(values)
+                    if "close" in item and float(item["close"]) > 0
+                ]
+                if spot_price and spot_price > 0 and closes:
+                    closes[-1] = float(spot_price)
+                if len(closes) >= MBB_LENGTH:
+                    return pd.Series(closes, dtype=float)
+        except Exception as e:
+            log(f"Candle source error ({tf}): {e}")
 
-    if len(spot_history) >= MBB_LENGTH:
-        return pd.Series(spot_history, dtype=float)
+    # ללא נרות אמיתיים לטיימפריים זה מדלגים כדי לא לייצר נר ארוך מזויף
     return None
 
 
@@ -139,7 +153,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_xau(tf, spot_price)
+        closes = fetch_real_candles(tf, spot_price)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
