@@ -18,7 +18,7 @@ MBB_MULT = 2.0
 LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
 LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
 
-# הכללת מחיר חי בנר האחרון (רלוונטי בעיקר לנרות קצרים/שעתיים; 1M/1W משתמשים בסדרה המלאה)
+# הכללת מחיר חי בנר האחרון (לנרות קצרים/שעתיים; 1M/1W משתמשים ביישור תאריכי)
 INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
 
 # התראת נקודת מפתח: בתוך ON_POINT_PCT או חצייה של קו 3
@@ -26,7 +26,7 @@ ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# ברירת מחדל: התראות בלבד (ללא מפת קו 3 בכל מחזור). אפשר להדליק זמנית לבדיקה עם SEND_L3_SNAPSHOT=true
+# ברירת מחדל: התראות נקודות מפתח בלבד
 SEND_L3_SNAPSHOT = os.getenv("SEND_L3_SNAPSHOT", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
@@ -36,8 +36,8 @@ INSPECT_TFS = [
 ]
 
 CHART_CONFIG = {
-    "1M": {"interval": "1mo", "range": "10y"},
-    "1W": {"interval": "1wk", "range": "5y"},
+    "1M": {"interval": "1mo", "range": "10y", "cal_resample": "ME"},
+    "1W": {"interval": "1wk", "range": "5y", "cal_resample": "W-SUN"},
     "1D": {"interval": "1d", "range": "2y"},
     "12H": {"interval": "1h", "range": "60d", "resample": "12h"},
     "8H": {"interval": "1h", "range": "60d", "resample": "8h"},
@@ -56,6 +56,7 @@ HEADERS = {
 triggered_l3_state = {}
 prev_spot_price = None
 last_l3_snapshot_sig = None
+logged_cal_dates = set()
 cycle_num = 0
 
 
@@ -140,10 +141,37 @@ def fetch_spot_price():
     return None
 
 
-def fetch_series_for_l3(tf: str, spot_price: float | None):
+def build_ohlc_df(res: dict):
+    timestamps = res.get("timestamp") or []
+    quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
+    raw_closes = quotes.get("close") or []
+    raw_highs = quotes.get("high") or raw_closes
+    raw_lows = quotes.get("low") or raw_closes
+    if not timestamps or not raw_closes:
+        return None
+
+    df = pd.DataFrame(
+        {
+            "dt": pd.to_datetime(timestamps, unit="s", utc=True),
+            "Close": pd.to_numeric(raw_closes, errors="coerce"),
+            "High": pd.to_numeric(raw_highs, errors="coerce"),
+            "Low": pd.to_numeric(raw_lows, errors="coerce"),
+        }
+    ).dropna(subset=["Close"])
+
+    df = df[df["Close"] > 0]
+    if df.empty:
+        return None
+
+    df["High"] = df["High"].fillna(df["Close"])
+    df["Low"] = df["Low"].fillna(df["Close"])
+    return df.set_index("dt").sort_index()
+
+
+def fetch_tf_data(tf: str, spot_price: float | None):
     cfg = CHART_CONFIG.get(tf)
     if not cfg:
-        return None, None
+        return None
     try:
         url = (
             f"https://query1.finance.yahoo.com/v8/finance/chart/GC%3DF"
@@ -154,60 +182,63 @@ def fetch_series_for_l3(tf: str, spot_price: float | None):
         payload = r.json()
         result_list = payload.get("chart", {}).get("result") or []
         if not result_list:
-            return None, None
+            return None
 
-        res = result_list[0]
-        timestamps = res.get("timestamp") or []
-        quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
-        raw_closes = quotes.get("close") or []
-        if not timestamps or not raw_closes:
-            return None, None
+        df = build_ohlc_df(result_list[0])
+        if df is None or df.empty:
+            return None
 
-        df = pd.DataFrame(
-            {
-                "dt": pd.to_datetime(timestamps, unit="s", utc=True),
-                "Close": pd.to_numeric(raw_closes, errors="coerce"),
-            }
-        ).dropna(subset=["Close"])
-
-        df = df[df["Close"] > 0]
-        if df.empty:
-            return None, None
-
-        df = df.set_index("dt").sort_index()
         if "resample" in cfg:
-            series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
+            close_s = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
+            high_s = df["High"].resample(cfg["resample"], origin="epoch").max().dropna()
+            low_s = df["Low"].resample(cfg["resample"], origin="epoch").min().dropna()
+        elif "cal_resample" in cfg:
+            rule = cfg["cal_resample"]
+            close_s = df["Close"].resample(rule).last().dropna()
+            high_s = df["High"].resample(rule).max().dropna()
+            low_s = df["Low"].resample(rule).min().dropna()
+            tail_dates = [d.strftime("%Y-%m-%d") for d in close_s.index[-3:]]
+            log_key = f"{tf}:{tail_dates[-1]}" if tail_dates else tf
+            if log_key not in logged_cal_dates:
+                logged_cal_dates.add(log_key)
+                log(f"[CAL {tf} ({rule})] last dates: {', '.join(tail_dates)}")
         else:
-            series = df["Close"]
+            close_s = df["Close"]
+            high_s = df["High"]
+            low_s = df["Low"]
 
-        if len(series) < MBB_LENGTH:
-            return None, None
+        if len(close_s) < MBB_LENGTH:
+            return None
 
-        # לנרות גדולים (1M, 1W) שומרים על הסדרה המלאה עד הנר האחרון כדי לא להזיז את חלון 34 הנרות אחורה
+        last_high = float(high_s.iloc[-1]) if len(high_s) else float(close_s.iloc[-1])
+        last_low = float(low_s.iloc[-1]) if len(low_s) else float(close_s.iloc[-1])
+        last_close = float(close_s.iloc[-1])
+
         if tf in ("1M", "1W"):
-            full_series = series.astype(float)
-            last_ts = full_series.index[-1].strftime("%Y-%m-%d")
-            return full_series, last_ts
+            series = close_s.astype(float)
+        else:
+            if len(close_s) <= MBB_LENGTH:
+                return None
+            closed_series = close_s.iloc[:-1].astype(float)
+            if len(closed_series) < MBB_LENGTH:
+                return None
+            if INCLUDE_LIVE_CANDLE and spot_price is not None and np.isfinite(spot_price) and spot_price > 0:
+                series = pd.concat(
+                    [closed_series.iloc[-(MBB_LENGTH - 1):], pd.Series([float(spot_price)])],
+                    ignore_index=True,
+                )
+            else:
+                series = closed_series
 
-        if len(series) <= MBB_LENGTH:
-            return None, None
-
-        closed_series = series.iloc[:-1].astype(float)
-        if len(closed_series) < MBB_LENGTH:
-            return None, None
-
-        if INCLUDE_LIVE_CANDLE and spot_price is not None and np.isfinite(spot_price) and spot_price > 0:
-            live_series = pd.concat(
-                [closed_series.iloc[-(MBB_LENGTH - 1):], pd.Series([float(spot_price)])],
-                ignore_index=True,
-            )
-            return live_series, "LIVE+CLOSED"
-
-        last_closed_ts = closed_series.index[-1].strftime("%Y-%m-%d %H:%M UTC")
-        return closed_series, last_closed_ts
+        return {
+            "closes": series,
+            "last_high": last_high,
+            "last_low": last_low,
+            "last_close": last_close,
+        }
     except Exception as e:
         log(f"Chart error ({tf}): {e}")
-    return None, None
+    return None
 
 
 def apply_alignment(val: float) -> float:
@@ -236,6 +267,23 @@ def crossed_level(prev_price: float | None, curr_price: float, level_val: float)
     return (prev_price - level_val) * (curr_price - level_val) <= 0.0
 
 
+def describe_technical_position(
+    spot_price: float, l3_val: float, last_high: float, last_low: float, is_cross: bool
+) -> str:
+    diff_pts = spot_price - l3_val
+    side = "מעל קו 3" if diff_pts > 0 else ("מתחת לקו 3" if diff_pts < 0 else "על קו 3")
+    cross_txt = " (חצייה פעילה)" if is_cross else ""
+
+    if spot_price > last_high:
+        candle_pos = "פורץ/מעל גבוה הנר האחרון"
+    elif spot_price < last_low:
+        candle_pos = "שובר/מתחת לנמוך הנר האחרון"
+    else:
+        candle_pos = "בתוך טווח הנר האחרון"
+
+    return f"{side}{cross_txt} (<code>{diff_pts:+.3f}</code>) | {candle_pos}"
+
+
 def send_l3_snapshot(spot_price: float, tf_l3_map: dict):
     global last_l3_snapshot_sig
     target_tfs = [tf for tf in INSPECT_TFS if tf in tf_l3_map]
@@ -248,19 +296,20 @@ def send_l3_snapshot(spot_price: float, tf_l3_map: dict):
     last_l3_snapshot_sig = sig
 
     lines = [
-        "🎯 <b>מפת קו 3 (אמצע MBB 34) בכל הנרות</b>",
-        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
-        f"• התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code> | נר חי: <code>{'ON' if INCLUDE_LIVE_CANDLE else 'OFF'}</code>",
+        "🎯 <b>מיקום טכני לקו 3 (אמצע MBB 34) בכל הנרות</b>",
+        f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
         info = tf_l3_map[tf]
         l3_val = info["l3"]
         dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
+        pos_txt = describe_technical_position(
+            spot_price, l3_val, info["last_high"], info["last_low"], False
+        )
         tag = " 👑" if tf in MAJOR_TFS else ""
         lines.append(
-            f"• <b>{tf}{tag}:</b> קו 3 = <code>{l3_val:.3f}</code> "
-            f"(מרחק <code>{dist_pct:.3f}%</code> | <code>{info['ref']}</code>)"
+            f"• <b>{tf}{tag}:</b> קו 3 = <code>{l3_val:.3f}</code> | מרחק <code>{dist_pct:.3f}%</code> | {pos_txt}"
         )
 
     send("\n".join(lines).strip())
@@ -279,10 +328,10 @@ def check_all_timeframes(spot_price: float | None):
     tf_l3_map = {}
 
     for tf in TIMEFRAMES:
-        series, ref_label = fetch_series_for_l3(tf, spot_price)
-        if series is None or series.empty:
+        tf_data = fetch_tf_data(tf, spot_price)
+        if not tf_data:
             continue
-        l3_info = calc_l3_line3(series)
+        l3_info = calc_l3_line3(tf_data["closes"])
         if not l3_info:
             continue
 
@@ -291,26 +340,38 @@ def check_all_timeframes(spot_price: float | None):
             "l3": l3_val,
             "lower": l3_info["lower"],
             "upper": l3_info["upper"],
-            "ref": ref_label,
+            "last_high": tf_data["last_high"],
+            "last_low": tf_data["last_low"],
         }
         checked_tfs.append(tf)
 
         if tf in INSPECT_TFS:
             dist = abs(spot_price - l3_val) / l3_val * 100.0
-            log(f"[Cycle {cycle_num}][{tf}][{ref_label}] L3={l3_val:.3f} (dist={dist:.3f}%)")
+            log(f"[Cycle {cycle_num}][{tf}] L3={l3_val:.3f} (dist={dist:.3f}%)")
 
         if INSPECT_ONLY_MODE:
             continue
 
         dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
-        is_hit = dist_pct <= ON_POINT_PCT or crossed_level(prev_spot_price, spot_price, l3_val)
+        did_cross = crossed_level(prev_spot_price, spot_price, l3_val)
+        is_hit = dist_pct <= ON_POINT_PCT or did_cross
 
         key = f"XAUUSD:{tf}:L3"
         active = bool(triggered_l3_state.get(key, False))
 
         if is_hit and not active:
             triggered_l3_state[key] = True
-            l3_hits.append((tf, l3_val, dist_pct, tf in MAJOR_TFS))
+            l3_hits.append(
+                (
+                    tf,
+                    l3_val,
+                    dist_pct,
+                    tf in MAJOR_TFS,
+                    did_cross,
+                    tf_data["last_high"],
+                    tf_data["last_low"],
+                )
+            )
         elif dist_pct > RESET_PCT and active:
             triggered_l3_state[key] = False
 
@@ -337,14 +398,16 @@ def check_all_timeframes(spot_price: float | None):
 
     lines = [
         header,
-        f"• נכס: <b>XAUUSD</b> | מחיר חי: <code>{spot_price:.3f}</code>",
+        f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
         f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
         "",
     ]
-    for tf, l3_val, dist_pct, is_major in l3_hits:
+    for tf, l3_val, dist_pct, is_major, did_cross, last_high, last_low in l3_hits:
         badge = " [נר גדול 👑]" if is_major else ""
+        pos_txt = describe_technical_position(spot_price, l3_val, last_high, last_low, did_cross)
         lines.append(
-            f"▸ <b>{tf}{badge}</b> — קו 3: <code>{l3_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)"
+            f"▸ <b>{tf}{badge}</b> — קו 3: <code>{l3_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)\n"
+            f"   מיקום טכני: {pos_txt}"
         )
 
     send("\n".join(lines))
