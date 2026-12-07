@@ -16,41 +16,22 @@ MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# התאמה באחוזים לפי טיימפריים (ניתן לעקוף דרך TF_OFFSETS_PCT_JSON)
-DEFAULT_TF_OFFSET_PCT = {
-    "1M": 0.0,
-    "1W": 0.0,
-    "1D": 0.0,
-    "12H": 0.0,
-    "8H": 0.0,
-    "6H": 0.0,
-    "4H": 0.0,
-    "2H": 0.0,
-    "1H": 0.0,
-    "30m": 0.0,
-    "15m": 0.0,
-}
-
-# התאמה בנקודות קבועות לפי טיימפריים (ניתן לעקוף דרך TF_OFFSETS_ABS_JSON)
+# הפרש קבוע בנקודות לכל נר (גרף פחות בוט), ניתן לעדכון דרך TF_OFFSETS_ABS_JSON
 DEFAULT_TF_OFFSET_ABS = {
-    "1M": 0.0,
-    "1W": 0.0,
-    "1D": 0.0,
-    "12H": 0.0,
-    "8H": 0.0,
-    "6H": 0.0,
-    "4H": 0.0,
-    "2H": 0.0,
-    "1H": 0.0,
-    "30m": 0.0,
-    "15m": 28.0,
+    "1M": 1135.30,
+    "1W": 266.03,
+    "1D": 168.19,
+    "12H": 94.41,
+    "8H": 60.46,
+    "6H": -19.96,
+    "4H": 35.80,
+    "2H": -20.68,
+    "1H": -23.24,
+    "30m": -24.11,
+    "15m": -53.04,
 }
 
-try:
-    _pct_env = json.loads(os.getenv("TF_OFFSETS_PCT_JSON", "{}"))
-    TF_OFFSET_PCT = {**DEFAULT_TF_OFFSET_PCT, **{k: float(v) for k, v in _pct_env.items()}}
-except Exception:
-    TF_OFFSET_PCT = DEFAULT_TF_OFFSET_PCT.copy()
+DEFAULT_TF_OFFSET_PCT = {tf: 0.0 for tf in TIMEFRAMES}
 
 try:
     _abs_env = json.loads(os.getenv("TF_OFFSETS_ABS_JSON", "{}"))
@@ -58,8 +39,11 @@ try:
 except Exception:
     TF_OFFSET_ABS = DEFAULT_TF_OFFSET_ABS.copy()
 
-GLOBAL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
-GLOBAL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
+try:
+    _pct_env = json.loads(os.getenv("TF_OFFSETS_PCT_JSON", "{}"))
+    TF_OFFSET_PCT = {**DEFAULT_TF_OFFSET_PCT, **{k: float(v) for k, v in _pct_env.items()}}
+except Exception:
+    TF_OFFSET_PCT = DEFAULT_TF_OFFSET_PCT.copy()
 
 INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
 
@@ -68,6 +52,7 @@ ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.02"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
+# ברירת מחדל: התראות נקודות מפתח (כל 5 הרמות). לדיווח מפה מלא בכל מחזור ניתן להגדיר SEND_SNAPSHOT=true
 SEND_SNAPSHOT = os.getenv("SEND_SNAPSHOT", os.getenv("SEND_L3_SNAPSHOT", "false")).strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
@@ -291,9 +276,9 @@ def fetch_tf_data(tf: str, spot_price: float | None):
     return None
 
 
-def apply_tf_alignment(val: float, tf: str) -> float:
-    pct = TF_OFFSET_PCT.get(tf, 0.0) + GLOBAL_OFFSET_PCT
-    pts = TF_OFFSET_ABS.get(tf, 0.0) + GLOBAL_OFFSET_ABS
+def apply_tf_offset(val: float, tf: str) -> float:
+    pts = TF_OFFSET_ABS.get(tf, 0.0)
+    pct = TF_OFFSET_PCT.get(tf, 0.0)
     return float(val * (1.0 + pct / 100.0) + pts)
 
 
@@ -304,19 +289,13 @@ def calc_five_lines(closes: pd.Series, tf: str):
     if not np.isfinite(mid) or not np.isfinite(sd) or mid <= 0:
         return None
 
-    half_mult = MBB_MULT / 2.0  # 1.0 כאשר MBB_MULT=2.0 -> חלוקה ל-5 קווים מדורגים
-    line1 = apply_tf_alignment(mid - (MBB_MULT * sd), tf)
-    line2 = apply_tf_alignment(mid - (half_mult * sd), tf)
-    line3 = apply_tf_alignment(mid, tf)
-    line4 = apply_tf_alignment(mid + (half_mult * sd), tf)
-    line5 = apply_tf_alignment(mid + (MBB_MULT * sd), tf)
-
+    half_mult = MBB_MULT / 2.0
     return [
-        ("קו 1 (תחתון)", line1),
-        ("קו 2", line2),
-        ("קו 3 (אמצע)", line3),
-        ("קו 4", line4),
-        ("קו 5 (עליון)", line5),
+        ("קו 1 (תחתון)", apply_tf_offset(mid - (MBB_MULT * sd), tf)),
+        ("קו 2", apply_tf_offset(mid - (half_mult * sd), tf)),
+        ("קו 3 (אמצע)", apply_tf_offset(mid, tf)),
+        ("קו 4", apply_tf_offset(mid + (half_mult * sd), tf)),
+        ("קו 5 (עליון)", apply_tf_offset(mid + (MBB_MULT * sd), tf)),
     ]
 
 
@@ -343,6 +322,15 @@ def describe_position(
     return f"{side}{cross_txt} (<code>{diff_pts:+.3f}</code>) | {candle_pos}"
 
 
+def format_all_five_lines_block(spot_price: float, lines_list: list[tuple[str, float]]) -> str:
+    rows = []
+    for lbl, val in lines_list:
+        dist_pct = abs(spot_price - val) / val * 100.0
+        rel = "מעל" if spot_price > val else ("מתחת" if spot_price < val else "על")
+        rows.append(f"     • {lbl}: <code>{val:.3f}</code> ({rel}, מרחק <code>{dist_pct:.3f}%</code>)")
+    return "\n".join(rows)
+
+
 def send_snapshot(spot_price: float, tf_lines_map: dict):
     global last_snapshot_sig
     target_tfs = [tf for tf in INSPECT_TFS if tf in tf_lines_map]
@@ -358,16 +346,15 @@ def send_snapshot(spot_price: float, tf_lines_map: dict):
     last_snapshot_sig = sig
 
     lines = [
-        "📊 <b>מפת מצב מלאה — כל הנרות וכל 5 הקווים</b>",
+        "📊 <b>מפת מצב מלאה — כל הנרות וכל 5 הרמות</b>",
         f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
         "",
     ]
     for tf in target_tfs:
         info = tf_lines_map[tf]
         tag = " 👑" if tf in MAJOR_TFS else ""
-        off_pct = TF_OFFSET_PCT.get(tf, 0.0) + GLOBAL_OFFSET_PCT
-        off_pts = TF_OFFSET_ABS.get(tf, 0.0) + GLOBAL_OFFSET_ABS
-        lines.append(f"<b>{tf}{tag}</b> (התאמה <code>{off_pct:+.2f}%</code> | <code>{off_pts:+.2f}</code>):")
+        off_pts = TF_OFFSET_ABS.get(tf, 0.0)
+        lines.append(f"<b>{tf}{tag}</b> (הפרש קבוע <code>{off_pts:+.2f}</code>):")
         for lbl, val in info["lines"]:
             dist_pct = abs(spot_price - val) / val * 100.0
             pos_txt = describe_position(spot_price, lbl, val, info["ref_high"], info["ref_low"], False)
@@ -431,6 +418,7 @@ def check_all_timeframes(spot_price: float | None):
                         did_cross,
                         tf_data["ref_high"],
                         tf_data["ref_low"],
+                        lines_list,
                     )
                 )
             elif dist_pct > RESET_PCT and active:
@@ -438,7 +426,7 @@ def check_all_timeframes(spot_price: float | None):
 
     log(
         f"[Cycle {cycle_num}] Spot={spot_price:.3f} | TFs={len(checked_tfs)}/{len(TIMEFRAMES)} | "
-        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'FIVE_LINES_ALERTS'} | Hits={len(hits)}"
+        f"Mode={'INSPECT' if INSPECT_ONLY_MODE else 'FIVE_LINES_FULL_ALERTS'} | Hits={len(hits)}"
     )
     prev_spot_price = spot_price
 
@@ -448,40 +436,33 @@ def check_all_timeframes(spot_price: float | None):
     if INSPECT_ONLY_MODE or not hits:
         return
 
-    has_major = any(h[4] for h in hits)
-    is_confluence = len(hits) >= 2
-    if has_major:
-        header = "👑🚨 <b>התראת נקודת מפתח — נר גדול (1M/1W/1D)</b>"
-    elif is_confluence:
-        header = "🔥 <b>קונפלואנס בכמה קווים/נרות במקביל</b>"
-    else:
-        header = "🎯 <b>התראת נקודת מפתח — 5 קווי MBB (34, 2)</b>"
-
-    lines = [
-        header,
-        f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>",
-        f"• שלב זיהוי: סף <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
-        "",
-    ]
-    for tf, line_label, line_val, dist_pct, is_major, did_cross, ref_high, ref_low in hits:
+    # התראה ראשונית: מוציא הודעה מפורטת לכל פגיעה/חצייה כולל כל 5 הרמות של אותו נר לבדיקה בגרף
+    for tf, line_label, line_val, dist_pct, is_major, did_cross, ref_high, ref_low, lines_list in hits:
         badge = " [נר גדול 👑]" if is_major else ""
-        stage_txt = "חצייה" if did_cross else "קרבה לנקודה"
+        stage_txt = "חצייה פעילה" if did_cross else "קרבה לנקודת מפתח"
         pos_txt = describe_position(spot_price, line_label, line_val, ref_high, ref_low, did_cross)
-        lines.append(
-            f"▸ <b>{tf}{badge}</b> — <b>{line_label}</b>: <code>{line_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b> | {stage_txt})\n"
-            f"   מיקום טכני: {pos_txt}"
-        )
+        all_five_txt = format_all_five_lines_block(spot_price, lines_list)
+        off_pts = TF_OFFSET_ABS.get(tf, 0.0)
 
-    send("\n".join(lines))
+        msg = (
+            f"🎯 <b>התראת נקודת מפתח — {tf}{badge}</b>\n"
+            f"• נכס: <b>XAUUSD</b> | ערך חי: <code>{spot_price:.3f}</code>\n"
+            f"• טריגר: <b>{line_label}</b> ב-<code>{line_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b> | {stage_txt})\n"
+            f"• מיקום טכני: {pos_txt}\n"
+            f"• הפרש קבוע לנר: <code>{off_pts:+.2f}</code> | סף: <b>{ON_POINT_PCT:.2f}%</b> | איפוס: <b>{RESET_PCT:.2f}%</b>\n"
+            f"• <b>כל 5 הרמות ב-{tf}:</b>\n"
+            f"{all_five_txt}"
+        )
+        send(msg)
 
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD 5-Lines Key-Level Bot...")
+    log("Starting XAUUSD 5-Lines Initial Alert Bot...")
     send(
-        "🟢 <b>XAUUSD Key-Level Bot Started (5 Lines & All TFs)</b>\n"
+        "🟢 <b>XAUUSD 5-Lines Alert Bot Started</b>\n"
         f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"קווים: <b>קו 1 עד קו 5</b> | סף: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>"
+        f"התראה ראשונית מציגה את <b>כל 5 הרמות</b> בכל פגיעה/חצייה | סף: <b>{ON_POINT_PCT:.2f}%</b>"
     )
     while True:
         try:
