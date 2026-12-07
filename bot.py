@@ -1,6 +1,7 @@
 import os
 import time
 import threading
+from io import StringIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
@@ -71,7 +72,6 @@ def fetch_spot_price():
 
 
 def fetch_closes_stooq(tf: str):
-    # משיכת היסטוריית זהב יומית מ-Stooq וריסאמפלינג לטיימפריימים השונים
     urls = [
         "https://stooq.com/q/d/l/?s=xauusd&i=d",
         "https://stooq.com/q/d/l/?s=gc.f&i=d",
@@ -80,7 +80,6 @@ def fetch_closes_stooq(tf: str):
         try:
             r = requests.get(url, timeout=15)
             r.raise_for_status()
-            from io import StringIO
             df = pd.read_csv(StringIO(r.text))
             if df is None or df.empty or "Close" not in df.columns:
                 continue
@@ -192,11 +191,4 @@ def main():
     while True:
         try:
             spot = fetch_spot_price()
-            check_all_timeframes(spot)
-        except Exception as e:
-            log(f"Loop error: {e}")
-        time.sleep(CHECK_INTERVAL)
-
-
-if __name__ == "__main__":
-    main()
+            check_all
