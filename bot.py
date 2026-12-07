@@ -99,7 +99,7 @@ def fetch_closes_tf(tf: str, spot_price: float | None):
     if not cfg:
         return None
 
-    for symbol in ["GC=F", "XAUUSD=X"]:
+    for symbol in ["XAUUSD=X", "GC=F"]:
         try:
             encoded_sym = requests.utils.quote(symbol, safe="")
             url = (
@@ -135,11 +135,11 @@ def fetch_closes_tf(tf: str, spot_price: float | None):
 
             df = df.set_index("dt")
             if "resample" in cfg:
-                df = df["Close"].resample(cfg["resample"]).last().dropna()
+                series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
             else:
-                df = df["Close"]
+                series = df["Close"]
 
-            closes = df.astype(float)
+            closes = series.astype(float)
             if len(closes) >= MBB_LENGTH:
                 return closes
         except Exception as e:
@@ -183,6 +183,10 @@ def check_all_timeframes(spot_price: float | None):
         levels = build_five_mbb_levels(closes)
         if not levels:
             continue
+
+        if tf == "4H":
+            formatted_lvls = " | ".join(f"{lbl}={val:.3f}" for lbl, val in levels)
+            log(f"4H levels: {formatted_lvls}")
 
         checked_tfs.append(tf)
         for label, level_val in levels:
