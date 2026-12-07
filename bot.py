@@ -48,7 +48,9 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_web():
     port = int(os.environ.get("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    log(f"HTTP health server listening on port {port}")
+    server.serve_forever()
 
 
 def send(msg: str):
