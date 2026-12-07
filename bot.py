@@ -12,9 +12,21 @@ CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
 MBB_LENGTH = 34
 MBB_MULT = 2.0
-BUFFER_PCT = 0.05
+BUFFER_PCT = 0.15
 RESET_PCT = 0.50
 CHECK_INTERVAL = 120
+
+BINANCE_INTERVAL_MAP = {
+    "1M": "1M",
+    "1W": "1w",
+    "1D": "1d",
+    "12H": "12h",
+    "8H": "8h",
+    "6H": "6h",
+    "4H": "4h",
+    "2H": "2h",
+    "1H": "1h",
+}
 
 triggered_state = {}
 
@@ -65,10 +77,14 @@ def fetch_spot_price():
             if d.get("items") and "xauPrice" in d["items"][0]
             else None,
         ),
+        (
+            "https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT",
+            lambda d: float(d["price"]) if "price" in d else None,
+        ),
     ]
     for url, parser in endpoints:
         try:
-            r = requests.get(url, timeout=15)
+            r = requests.get(url, timeout=12)
             r.raise_for_status()
             val = parser(r.json())
             if val and val > 0:
@@ -78,56 +94,25 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_from_stooq(tf: str):
-    interval_map = {
-        "1M": "m",
-        "1W": "w",
-        "1D": "d",
-        "12H": "60",
-        "8H": "60",
-        "6H": "60",
-        "4H": "60",
-        "2H": "60",
-        "1H": "60",
-    }
-    resample_map = {
-        "12H": "12h",
-        "8H": "8h",
-        "6H": "6h",
-        "4H": "4h",
-        "2H": "2h",
-    }
-    iv = interval_map.get(tf, "60")
-    for sym in ["xauusd", "gc.f"]:
-        try:
-            url = f"https://stooq.com/q/d/l/?s={sym}&i={iv}" if iv in ("d", "w", "m") else f"https://stooq.com/q/l/?s={sym}&i={iv}"
-            r = requests.get(url, timeout=15)
-            r.raise_for_status()
-            lines = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
-            if len(lines) < 2:
-                continue
-            rows = []
-            for ln in lines[1:]:
-                parts = ln.split(",")
-                if len(parts) >= 5:
-                    try:
-                        close_val = float(parts[4])
-                        if close_val > 0:
-                            rows.append(close_val)
-                    except ValueError:
-                        continue
-            if not rows:
-                continue
-            closes = pd.Series(rows, dtype=float)
-            if tf in resample_map:
-                rule = resample_map[tf]
-                idx = pd.date_range(end=pd.Timestamp.utcnow(), periods=len(closes), freq="1h")
-                df = pd.DataFrame({"Close": closes.values}, index=idx)
-                closes = df["Close"].resample(rule).last().dropna()
-            if len(closes) >= MBB_LENGTH:
-                return closes
-        except Exception as e:
-            log(f"Stooq error ({tf} / {sym}): {e}")
+def fetch_closes_binance(tf: str):
+    interval = BINANCE_INTERVAL_MAP.get(tf)
+    if not interval:
+        return None
+    try:
+        url = (
+            f"https://api.binance.com/api/v3/klines"
+            f"?symbol=PAXGUSDT&interval={interval}&limit=120"
+        )
+        r = requests.get(url, timeout=12)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list) or len(data) < MBB_LENGTH:
+            return None
+        closes = [float(row[4]) for row in data if len(row) > 4 and float(row[4]) > 0]
+        if len(closes) >= MBB_LENGTH:
+            return pd.Series(closes, dtype=float)
+    except Exception as e:
+        log(f"Klines error ({tf}): {e}")
     return None
 
 
@@ -160,7 +145,7 @@ def check_all_timeframes(spot_price: float | None):
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_from_stooq(tf)
+        closes = fetch_closes_binance(tf)
         if closes is None or closes.empty:
             continue
         levels = build_five_mbb_levels(closes)
