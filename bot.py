@@ -14,7 +14,7 @@ MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# התאמה אופציונלית של קו 3 (למשל -0.60 או 0.0)
+# התאמה אופציונלית של קו 3
 LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
 LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
 
@@ -210,31 +210,40 @@ def fetch_tf_data(tf: str, spot_price: float | None):
         if len(close_s) < MBB_LENGTH:
             return None
 
-        last_high = float(high_s.iloc[-1]) if len(high_s) else float(close_s.iloc[-1])
-        last_low = float(low_s.iloc[-1]) if len(low_s) else float(close_s.iloc[-1])
-        last_close = float(close_s.iloc[-1])
-
         if tf in ("1M", "1W"):
             series = close_s.astype(float)
+            ref_high = float(high_s.iloc[-1]) if len(high_s) else float(series.iloc[-1])
+            ref_low = float(low_s.iloc[-1]) if len(low_s) else float(series.iloc[-1])
+            ref_close = float(series.iloc[-1])
         else:
             if len(close_s) <= MBB_LENGTH:
                 return None
-            closed_series = close_s.iloc[:-1].astype(float)
-            if len(closed_series) < MBB_LENGTH:
+            closed_closes = close_s.iloc[:-1].astype(float)
+            closed_highs = high_s.iloc[:-1].astype(float)
+            closed_lows = low_s.iloc[:-1].astype(float)
+            if len(closed_closes) < MBB_LENGTH:
                 return None
+
+            ref_high = float(closed_highs.iloc[-1])
+            ref_low = float(closed_lows.iloc[-1])
+            ref_close = float(closed_closes.iloc[-1])
+
+            if tf == "15m":
+                log(f"[15m YH] last_closed={ref_close:.3f} (high={ref_high:.3f}, low={ref_low:.3f})")
+
             if INCLUDE_LIVE_CANDLE and spot_price is not None and np.isfinite(spot_price) and spot_price > 0:
                 series = pd.concat(
-                    [closed_series.iloc[-(MBB_LENGTH - 1):], pd.Series([float(spot_price)])],
+                    [closed_closes.iloc[-(MBB_LENGTH - 1):], pd.Series([float(spot_price)])],
                     ignore_index=True,
                 )
             else:
-                series = closed_series
+                series = closed_closes
 
         return {
             "closes": series,
-            "last_high": last_high,
-            "last_low": last_low,
-            "last_close": last_close,
+            "ref_high": ref_high,
+            "ref_low": ref_low,
+            "ref_close": ref_close,
         }
     except Exception as e:
         log(f"Chart error ({tf}): {e}")
@@ -268,18 +277,18 @@ def crossed_level(prev_price: float | None, curr_price: float, level_val: float)
 
 
 def describe_technical_position(
-    spot_price: float, l3_val: float, last_high: float, last_low: float, is_cross: bool
+    spot_price: float, l3_val: float, ref_high: float, ref_low: float, is_cross: bool
 ) -> str:
     diff_pts = spot_price - l3_val
     side = "מעל קו 3" if diff_pts > 0 else ("מתחת לקו 3" if diff_pts < 0 else "על קו 3")
     cross_txt = " (חצייה פעילה)" if is_cross else ""
 
-    if spot_price > last_high:
-        candle_pos = "פורץ/מעל גבוה הנר האחרון"
-    elif spot_price < last_low:
-        candle_pos = "שובר/מתחת לנמוך הנר האחרון"
+    if spot_price > ref_high:
+        candle_pos = "מעל גבוה הנר הסגור האחרון"
+    elif spot_price < ref_low:
+        candle_pos = "מתחת לנמוך הנר הסגור האחרון"
     else:
-        candle_pos = "בתוך טווח הנר האחרון"
+        candle_pos = "בתוך טווח הנר הסגור האחרון"
 
     return f"{side}{cross_txt} (<code>{diff_pts:+.3f}</code>) | {candle_pos}"
 
@@ -305,7 +314,7 @@ def send_l3_snapshot(spot_price: float, tf_l3_map: dict):
         l3_val = info["l3"]
         dist_pct = abs(spot_price - l3_val) / l3_val * 100.0
         pos_txt = describe_technical_position(
-            spot_price, l3_val, info["last_high"], info["last_low"], False
+            spot_price, l3_val, info["ref_high"], info["ref_low"], False
         )
         tag = " 👑" if tf in MAJOR_TFS else ""
         lines.append(
@@ -340,8 +349,8 @@ def check_all_timeframes(spot_price: float | None):
             "l3": l3_val,
             "lower": l3_info["lower"],
             "upper": l3_info["upper"],
-            "last_high": tf_data["last_high"],
-            "last_low": tf_data["last_low"],
+            "ref_high": tf_data["ref_high"],
+            "ref_low": tf_data["ref_low"],
         }
         checked_tfs.append(tf)
 
@@ -368,8 +377,8 @@ def check_all_timeframes(spot_price: float | None):
                     dist_pct,
                     tf in MAJOR_TFS,
                     did_cross,
-                    tf_data["last_high"],
-                    tf_data["last_low"],
+                    tf_data["ref_high"],
+                    tf_data["ref_low"],
                 )
             )
         elif dist_pct > RESET_PCT and active:
@@ -402,9 +411,9 @@ def check_all_timeframes(spot_price: float | None):
         f"• סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>",
         "",
     ]
-    for tf, l3_val, dist_pct, is_major, did_cross, last_high, last_low in l3_hits:
+    for tf, l3_val, dist_pct, is_major, did_cross, ref_high, ref_low in l3_hits:
         badge = " [נר גדול 👑]" if is_major else ""
-        pos_txt = describe_technical_position(spot_price, l3_val, last_high, last_low, did_cross)
+        pos_txt = describe_technical_position(spot_price, l3_val, ref_high, ref_low, did_cross)
         lines.append(
             f"▸ <b>{tf}{badge}</b> — קו 3: <code>{l3_val:.3f}</code> (סטייה <b>{dist_pct:.3f}%</b>)\n"
             f"   מיקום טכני: {pos_txt}"
