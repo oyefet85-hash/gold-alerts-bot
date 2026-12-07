@@ -1,7 +1,6 @@
 import os
 import time
 import threading
-from io import StringIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
@@ -11,6 +10,18 @@ TOKEN = os.getenv("BOT_TOKEN", "9165708008:AAEUbHBa3DD5MGg9HwYCOdcHT_tFZa-fT2c")
 CHAT_ID = os.getenv("CHAT_ID", "8795009653")
 
 TIMEFRAMES = ["1M", "1W", "1D", "12H", "8H", "6H", "4H", "2H", "1H"]
+BN_INTERVAL = {
+    "1M": "1M",
+    "1W": "1w",
+    "1D": "1d",
+    "12H": "12h",
+    "8H": "8h",
+    "6H": "6h",
+    "4H": "4h",
+    "2H": "2h",
+    "1H": "1h",
+}
+
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 BUFFER_PCT = 0.15
@@ -18,7 +29,6 @@ RESET_PCT = 0.50
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
 triggered_state = {}
-price_history = []
 
 
 def log(msg: str):
@@ -58,6 +68,7 @@ def fetch_spot_price():
     endpoints = [
         ("https://api.gold-api.com/price/XAU", lambda d: float(d["price"]) if "price" in d else None),
         ("https://data-asg.goldprice.org/dbXRates/USD", lambda d: float(d["items"][0]["xauPrice"]) if d.get("items") and "xauPrice" in d["items"][0] else None),
+        ("https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT", lambda d: float(d["price"]) if "price" in d else None),
     ]
     for url, parser in endpoints:
         try:
@@ -71,32 +82,26 @@ def fetch_spot_price():
     return None
 
 
-def fetch_closes_stooq(tf: str):
-    urls = [
-        "https://stooq.com/q/d/l/?s=xauusd&i=d",
-        "https://stooq.com/q/d/l/?s=gc.f&i=d",
-    ]
-    for url in urls:
+def fetch_closes_binance(tf: str):
+    interval = BN_INTERVAL.get(tf)
+    if not interval:
+        return None
+    for base_url in ["https://api.binance.com", "https://data-api.binance.vision"]:
         try:
-            r = requests.get(url, timeout=15)
+            r = requests.get(
+                f"{base_url}/api/v3/klines",
+                params={"symbol": "PAXGUSDT", "interval": interval, "limit": 120},
+                timeout=15,
+            )
             r.raise_for_status()
-            df = pd.read_csv(StringIO(r.text))
-            if df is None or df.empty or "Close" not in df.columns:
+            rows = r.json()
+            if not rows:
                 continue
-            df = df.dropna(subset=["Close"])
-            if "Date" in df.columns:
-                df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-                df = df.dropna(subset=["Date"]).set_index("Date").sort_index()
-            if tf == "1W":
-                s = df["Close"].resample("W").last().dropna()
-            elif tf == "1M":
-                s = df["Close"].resample("ME").last().dropna()
-            else:
-                s = df["Close"].astype(float)
-            if len(s) >= MBB_LENGTH:
-                return s.astype(float)
+            closes = pd.Series([float(row[4]) for row in rows], dtype=float)
+            if len(closes) >= MBB_LENGTH:
+                return closes
         except Exception as e:
-            log(f"History error ({tf}): {e}")
+            log(f"Klines error ({tf} / {base_url}): {e}")
     return None
 
 
@@ -124,19 +129,13 @@ def check_all_timeframes(spot_price: float | None):
         log("No spot price in cycle")
         return
 
-    price_history.append(spot_price)
-    del price_history[:-300]
-
     hits = []
     checked_tfs = []
 
     for tf in TIMEFRAMES:
-        closes = fetch_closes_stooq(tf)
+        closes = fetch_closes_binance(tf)
         if closes is None or closes.empty:
-            if len(price_history) >= MBB_LENGTH:
-                closes = pd.Series(price_history, dtype=float)
-            else:
-                continue
+            continue
         levels = build_five_mbb_levels(closes)
         if not levels:
             continue
@@ -191,4 +190,11 @@ def main():
     while True:
         try:
             spot = fetch_spot_price()
-            check_all
+            check_all_timeframes(spot)
+        except Exception as e:
+            log(f"Loop error: {e}")
+        time.sleep(CHECK_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
