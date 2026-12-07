@@ -26,11 +26,13 @@ MBB_LENGTH = 34
 MBB_MULT = 2.0
 RSI_LENGTH = 14
 RSI_RESET_DELTA = 3.0
+RSI_MIN_PRICE_MOVE_PCT = 0.50
 BUFFER_PCT = 0.05
 RESET_PCT = 0.50
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
 
 triggered_state = {}
+last_rsi_alert_price = {}
 
 
 def log(msg: str):
@@ -158,6 +160,14 @@ def compute_rsi_pair(closes: pd.Series, period: int = RSI_LENGTH):
     return prev_val, curr_val
 
 
+def can_trigger_rsi_by_price(state_key: str, spot_price: float) -> bool:
+    prev_price = last_rsi_alert_price.get(state_key)
+    if prev_price is None or prev_price <= 0:
+        return True
+    move_pct = abs(spot_price - prev_price) / prev_price * 100.0
+    return move_pct >= RSI_MIN_PRICE_MOVE_PCT
+
+
 def check_all_timeframes(spot_price: float | None):
     if not spot_price or spot_price <= 0:
         log("No spot price in cycle")
@@ -199,8 +209,13 @@ def check_all_timeframes(spot_price: float | None):
             ]
             for ev_key, desc, is_cross, is_reset in cross_events:
                 state_key = f"XAUUSD:{tf}:{ev_key}"
-                if is_cross and not triggered_state.get(state_key, False):
+                if (
+                    is_cross
+                    and not triggered_state.get(state_key, False)
+                    and can_trigger_rsi_by_price(state_key, spot_price)
+                ):
                     triggered_state[state_key] = True
+                    last_rsi_alert_price[state_key] = spot_price
                     line = (
                         f"▸ <b>{tf}</b> — RSI({RSI_LENGTH}) {desc}: "
                         f"<code>{prev_rsi:.1f}</code> → <b>{curr_rsi:.1f}</b>"
@@ -224,7 +239,10 @@ def check_all_timeframes(spot_price: float | None):
     lines = [
         header,
         f"• נכס: <b>XAUUSD</b> | מחיר נוכחי: <code>{spot_price:.3f}</code>",
-        f"• סף MBB: <b>{BUFFER_PCT:.2f}%</b> | איפוס MBB: <b>{RESET_PCT:.2f}%</b> | איפוס RSI: <b>±{RSI_RESET_DELTA:.1f}</b>",
+        (
+            f"• סף MBB: <b>{BUFFER_PCT:.2f}%</b> | איפוס MBB: <b>{RESET_PCT:.2f}%</b> | "
+            f"שינוי מחיר RSI: <b>{RSI_MIN_PRICE_MOVE_PCT:.2f}%</b>"
+        ),
     ]
     if is_confluence:
         lines.append(f"• טיימפריימים במקביל: <b>{', '.join(distinct_tfs)}</b>")
@@ -240,7 +258,8 @@ def main():
     send(
         "🟢 <b>XAUUSD MBB + RSI Bot Started</b>\n"
         f"טיימפריימים: {', '.join(TIMEFRAMES)}\n"
-        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} (סף {BUFFER_PCT:.2f}%, איפוס {RESET_PCT:.2f}%) | RSI({RSI_LENGTH}) חציות 70/30"
+        f"MBB: Length={MBB_LENGTH}, Mult={MBB_MULT} (סף {BUFFER_PCT:.2f}%, איפוס {RESET_PCT:.2f}%) | "
+        f"RSI({RSI_LENGTH}) חציות 70/30 (שינוי מחיר מינימלי {RSI_MIN_PRICE_MOVE_PCT:.2f}%)"
     )
     while True:
         try:
