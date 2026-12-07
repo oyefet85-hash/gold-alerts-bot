@@ -14,21 +14,21 @@ MAJOR_TFS = {"1M", "1W", "1D"}
 MBB_LENGTH = 34
 MBB_MULT = 2.0
 
-# התאמת קו 3 לקראת הגרף (למשל -0.60 או -20.0)
+# התאמה אופציונלית של קו 3 (למשל -0.60 או 0.0)
 LEVEL_OFFSET_PCT = float(os.getenv("LEVEL_OFFSET_PCT", "0.0"))
 LEVEL_OFFSET_ABS = float(os.getenv("LEVEL_OFFSET_ABS", "0.0"))
 
-# אפשרות לבדוק הכללת מחיר חי בנר האחרון
+# הכללת מחיר חי בנר האחרון (רלוונטי בעיקר לנרות קצרים/שעתיים; 1M/1W משתמשים בסדרה המלאה)
 INCLUDE_LIVE_CANDLE = os.getenv("INCLUDE_LIVE_CANDLE", "false").strip().lower() in ("1", "true", "yes", "on")
 
-# התראת נקודת מפתח על קו 3: בתוך ON_POINT_PCT או חצייה של קו 3
+# התראת נקודת מפתח: בתוך ON_POINT_PCT או חצייה של קו 3
 ON_POINT_PCT = float(os.getenv("ON_POINT_PCT", "0.01"))
 RESET_PCT = float(os.getenv("RESET_PCT", "0.35"))
 CHECK_INTERVAL = max(15, int(os.getenv("CHECK_INTERVAL_SECONDS", "120")))
 
-# מצב בדיקת קו 3 בלבד או התראות נקודות מפתח
+# ברירת מחדל: התראות בלבד (ללא מפת קו 3 בכל מחזור). אפשר להדליק זמנית לבדיקה עם SEND_L3_SNAPSHOT=true
+SEND_L3_SNAPSHOT = os.getenv("SEND_L3_SNAPSHOT", "false").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_ONLY_MODE = os.getenv("INSPECT_ONLY_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
-SEND_L3_SNAPSHOT = os.getenv("SEND_L3_SNAPSHOT", "true").strip().lower() in ("1", "true", "yes", "on")
 INSPECT_TFS = [
     tf.strip()
     for tf in os.getenv("INSPECT_TFS", "1M,1W,1D,12H,8H,4H,2H,1H,30m,15m").split(",")
@@ -179,6 +179,15 @@ def fetch_series_for_l3(tf: str, spot_price: float | None):
             series = df["Close"].resample(cfg["resample"], origin="epoch").last().dropna()
         else:
             series = df["Close"]
+
+        if len(series) < MBB_LENGTH:
+            return None, None
+
+        # לנרות גדולים (1M, 1W) שומרים על הסדרה המלאה עד הנר האחרון כדי לא להזיז את חלון 34 הנרות אחורה
+        if tf in ("1M", "1W"):
+            full_series = series.astype(float)
+            last_ts = full_series.index[-1].strftime("%Y-%m-%d")
+            return full_series, last_ts
 
         if len(series) <= MBB_LENGTH:
             return None, None
@@ -343,11 +352,11 @@ def check_all_timeframes(spot_price: float | None):
 
 def main():
     threading.Thread(target=start_web, daemon=True).start()
-    log("Starting XAUUSD L3 key-level bot...")
+    log("Starting XAUUSD L3 Key-Level Bot...")
     send(
         "🟢 <b>XAUUSD L3 Key-Level Bot Started</b>\n"
         f"נרות: <b>{', '.join(TIMEFRAMES)}</b>\n"
-        f"התאמה: <code>{LEVEL_OFFSET_PCT:+.3f}%</code> | <code>{LEVEL_OFFSET_ABS:+.3f}</code> | נר חי: <code>{'ON' if INCLUDE_LIVE_CANDLE else 'OFF'}</code>"
+        f"סף נקודה: <b>{ON_POINT_PCT:.2f}%</b> או חצייה | איפוס: <b>{RESET_PCT:.2f}%</b>"
     )
     while True:
         try:
