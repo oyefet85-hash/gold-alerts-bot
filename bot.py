@@ -1,4 +1,3 @@
-import json
 import os
 import time
 import threading
@@ -16,8 +15,7 @@ MBB_LENGTH = 34
 MBB_MULT = 2.0
 BUFFER_PCT = 0.05
 RESET_PCT = 0.50
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "120"))
-STATE_FILE = os.getenv("STATE_FILE", "triggered_state.json")
+CHECK_INTERVAL = 120
 
 YF_MAP = {
     "1M": {"interval": "1mo", "period": "10y"},
@@ -31,34 +29,11 @@ YF_MAP = {
     "1H": {"interval": "1h", "period": "60d"},
 }
 
+triggered_state = {}
+
 
 def log(msg: str):
     print(msg, flush=True)
-
-
-def load_state() -> dict:
-    if not os.path.exists(STATE_FILE):
-        return {}
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        log(f"State load error: {e}")
-        return {}
-
-
-def save_state(state: dict):
-    try:
-        tmp_path = f"{STATE_FILE}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, STATE_FILE)
-    except Exception as e:
-        log(f"State save error: {e}")
-
-
-triggered_state = load_state()
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -162,7 +137,6 @@ def check_all_timeframes(spot_price: float | None):
 
     hits = []
     checked_tfs = []
-    state_changed = False
 
     for tf in TIMEFRAMES:
         closes = fetch_closes_yf(tf)
@@ -182,14 +156,9 @@ def check_all_timeframes(spot_price: float | None):
 
             if dist_pct <= BUFFER_PCT and not currently_triggered:
                 triggered_state[key] = True
-                state_changed = True
                 hits.append((tf, label, level_val, dist_pct))
             elif dist_pct > RESET_PCT and currently_triggered:
                 triggered_state[key] = False
-                state_changed = True
-
-    if state_changed:
-        save_state(triggered_state)
 
     log(f"Spot={spot_price:.3f} | Checked TFs={','.join(checked_tfs)} | Hits={len(hits)}")
 
